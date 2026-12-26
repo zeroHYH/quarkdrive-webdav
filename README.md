@@ -99,6 +99,40 @@ services:
 
 启动后，用webdav客户端或者浏览器连接http://nas地址:8080 即可
 
+## 扫码登录、Cookie 持久化与热更新
+
+除了手动传入 `QUARK_COOKIE`，现在也支持直接使用夸克网页端扫码登录并自动保存/保活 Cookie：
+
+### 1. 命令行交互式扫码登录（推荐）
+
+```bash
+quarkdrive-webdav qr login --cookie-file ./quark_cookie.txt
+```
+
+也可以分步生成与查询二维码：
+
+```bash
+quarkdrive-webdav qr generate
+quarkdrive-webdav qr query --token <TOKEN> --request-id <REQUEST_ID> --cookie-file ./quark_cookie.txt
+```
+
+### 2. 使用 Cookie 文件启动并开启自动保活
+
+```bash
+quarkdrive-webdav \
+  --cookie-file ./quark_cookie.txt \
+  --cookie-refresh-interval 21600 \
+  -U '用户名' -W '密码' -p 8080
+```
+
+- `--cookie-file` / `QUARK_COOKIE_FILE`：启动时优先从文件加载 Cookie，服务端响应中刷新出的 `__puus` 等字段会自动原子写回文件（Unix 下权限为 `0600`）；若启动时文件尚不存在，会以空登录态启动供网页端 `/_qr` 扫码填充。
+- `--cookie-refresh-interval` / `COOKIE_REFRESH_INTERVAL`：定时保活间隔（秒），默认 `21600`（6 小时），设为 `0` 可关闭。
+
+### 3. 网页端扫码热更新 (`/_qr`) 与全局 Basic Auth
+
+- 服务运行期间，可在浏览器访问 `http://地址:8080/_qr`（若配置了 `--strip-prefix /dav-xxx`，则访问 `/dav-xxx/_qr`），手机夸克 App 扫码后即可**免重启**热更新内存 Cookie 并写回持久化文件。
+- 配置 `-U` / `-W`（或 `WEBDAV_AUTH_USER` / `WEBDAV_AUTH_PASSWORD`）后，**全局 Basic Auth** 会统一保护 WebDAV 接口、浏览器目录页以及 `/_qr` 全部扫码接口。
+
 
 ## 🚨 免责声明
 

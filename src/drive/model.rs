@@ -58,6 +58,7 @@ pub struct GetFilesDownloadUrlsRequest {
     pub fids: Vec<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct GetFileItem {
     pub fid: String,
@@ -183,7 +184,7 @@ impl GetFilesDownloadUrlsResponse {
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Response<T, U> {
-    pub status: u8,
+    pub status: u16,
     pub code: u32,
     pub message: String,
     pub timestamp: u64,
@@ -216,18 +217,21 @@ pub struct FilesMetadata {
 
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeleteFilesData {
     pub task_id: String,
     pub finish: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeleteFilesMetadata {
     pub tq_gap: u32,
 }
 
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateFolderData {
     pub finish: bool,
@@ -269,6 +273,7 @@ pub struct GetSpaceInfoResponseData {
     pub use_capacity: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct GetSpaceInfoResponseMetaData {
 
@@ -548,7 +553,6 @@ mod tests {
 
     #[test]
     fn test_response_error_status() {
-        // status is u8 in the API (200 = success, other values = error)
         let json = r#"{
             "status": 0,
             "code": 10001,
@@ -561,6 +565,25 @@ mod tests {
         assert_ne!(resp.status, 200);
         assert_eq!(resp.code, 10001);
         assert_eq!(resp.message, "invalid params");
+    }
+
+    #[test]
+    fn test_response_http_error_status_above_255() {
+        for code in [401u16, 403, 500] {
+            let json = format!(
+                r#"{{
+                    "status": {},
+                    "code": 31001,
+                    "message": "error",
+                    "timestamp": 1704067200,
+                    "data": {{}},
+                    "metadata": {{}}
+                }}"#,
+                code
+            );
+            let resp: Response<EmptyData, EmptyMetadata> = serde_json::from_str(&json).unwrap();
+            assert_eq!(resp.status, code);
+        }
     }
 
     // --- Callback serialization ---

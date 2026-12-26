@@ -11,10 +11,9 @@ use reqwest_retry::policies::ExponentialBackoff;
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use tokio::time;
 use tracing::{debug, error};
 
-use base64::{Engine as _, engine::{self, general_purpose}, alphabet};
+use base64::{Engine as _, engine::general_purpose};
 
 
 use reqwest::{
@@ -27,7 +26,6 @@ use dav_server::fs::{DavDirEntry, DavMetaData, FsFuture, FsResult};
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use headers::Cookie;
 use moka::future::FutureExt;
 
 pub mod model;
@@ -53,6 +51,29 @@ pub struct QuarkDrive {
     client: ClientWithMiddleware,
     download_client: ClientWithMiddleware,
     md5_cache: Arc<DashMap<String, String>>,
+    download_url_cache: moka::future::Cache<String, String>,
+}
+
+/// 检查夸克 OSS 下载直链是否已过期（提前 60 秒预留缓冲）。
+pub fn is_url_expired(url: &str) -> bool {
+    if let Ok(oss_url) = ::url::Url::parse(url) {
+        let expires = oss_url.query_pairs().find_map(|(k, v)| {
+            if k == "Expires"
+                && let Ok(expires) = v.parse::<u64>()
+            {
+                return Some(expires);
+            }
+            None
+        });
+        if let Some(expires) = expires {
+            let current_ts = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            return current_ts + 60 >= expires;
+        }
+    }
+    false
 }
 
 impl DavMetaData for QuarkFile {
@@ -78,7 +99,7 @@ impl DavDirEntry for QuarkFile {
         self.file_name.as_bytes().to_vec()
     }
 
-    fn metadata(&self) -> FsFuture<Box<dyn DavMetaData>> {
+    fn metadata(&self) -> FsFuture<'_, Box<dyn DavMetaData>> {
         async move { Ok(Box::new(self.clone()) as Box<dyn DavMetaData>) }.boxed()
     }
 }
@@ -144,12 +165,17 @@ impl QuarkDrive {
             config.cookie.clone(),
             config.cookie_file.clone(),
         );
+        let download_url_cache = moka::future::Cache::builder()
+            .max_capacity(1000)
+            .time_to_live(Duration::from_secs(900))
+            .build();
         let drive = Self {
             config,
             cookie_store,
             client,
             download_client,
             md5_cache: Arc::new(DashMap::new()),
+            download_url_cache,
         };
 
 
@@ -166,118 +192,85 @@ impl QuarkDrive {
     {
         let cookie = self.resolve_cookies().await;
         let url = reqwest::Url::parse(&url)?;
-        let res = if let Some(headers) = header {
-            self.client
-                .get(url.clone())
-                .headers(headers)
-                .header("Cookie", cookie)
-                .send()
-                .await?
-        } else {
-            self.client
-                .get(url.clone())
-                .header("Cookie", cookie)
-                .send()
-                .await?
-        };
+        let mut req_builder = self.client.get(url.clone()).header("Cookie", cookie);
+        if let Some(headers) = header {
+            req_builder = req_builder.headers(headers);
+        }
+        let res = req_builder.send().await?;
         match res.error_for_status_ref() {
             Ok(_) => {
                 if res.status() == StatusCode::NO_CONTENT {
                     return Ok(None);
                 }
                 self.update_cookie_from_response(&res).await;
-                // let res = res.text().await?;
-                // println!("{}: {}", url, res);
-                // let res = serde_json::from_str(&res)?;
                 let res = res.json::<U>().await?;
                 Ok(Some(res))
             }
             Err(err) => {
                 let err_msg = res.text().await?;
                 debug!(error = %err_msg, url = %url, "request failed");
-                match err.status() {
-                    Some(
-                        _status_code
-                        @
-                        // 4xx
-                        ( StatusCode::REQUEST_TIMEOUT
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::FORBIDDEN
-                        // 5xx
-                        | StatusCode::INTERNAL_SERVER_ERROR
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT),
-                    ) => {
-                        time::sleep(Duration::from_secs(1)).await;
-                        let cookie = self.resolve_cookies().await;
-                        let res = self
-                            .client
-                            .get(url.clone())
-                            .header("Cookie", cookie)
-                            .send()
-                            .await?;
-                        if res.status() == StatusCode::NO_CONTENT {
-                            return Ok(None);
-                        }
-                        self.update_cookie_from_response(&res).await;
-                        let res = res.json::<U>().await?;
-                        Ok(Some(res))
-                    }
-                    _ => Err(err.into()),
-                }
+                Err(err.into())
             }
         }
     }
     async fn update_cookie_from_response(&self, res: &reqwest::Response) {
         self.cookie_store.update_and_persist(res.headers()).await;
     }
-    
-    async fn post_request<T, U>(&self, url: String, r: &T, headers: Option<HeaderMap> ) -> Result<Option<U>>
+
+    pub fn has_cookie(&self) -> bool {
+        !self.cookie_store.is_empty()
+    }
+
+    /// 热更新运行中的 Cookie，并清理直链与 MD5 缓存以避免混用旧账号数据。
+    pub async fn replace_cookies(
+        &self,
+        new_cookies: &std::collections::BTreeMap<String, String>,
+    ) -> Result<bool> {
+        let persisted = self.cookie_store.replace_all(new_cookies).await?;
+        self.download_url_cache.invalidate_all();
+        self.md5_cache.clear();
+        Ok(persisted)
+    }
+
+    /// 检查当前登录态是否可用，成功时返回 `(used_bytes, total_bytes)`。
+    pub async fn check_health(&self) -> Result<(u64, u64)> {
+        if !self.has_cookie() {
+            return Err(anyhow::anyhow!("no quark cookie configured"));
+        }
+        self.get_quota().await
+    }
+
+    async fn post_request<T, U>(&self, url: String, r: &T, headers: Option<HeaderMap>) -> Result<Option<U>>
     where
         T: Serialize + ?Sized,
         U: DeserializeOwned,
     {
         let cookie = self.resolve_cookies().await;
         let url = reqwest::Url::parse(&url)?;
-        let res = if let Some(headers) = headers {
-            let is_xml = headers
-                .get("Content-Type")
-                .map(|v| v == "application/xml")
-                .unwrap_or(false);
-            if is_xml {
-                let body = serde_json::to_value(r)?
-                    .as_str()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| serde_json::to_string(r).unwrap());
-                self.client
-                    .post(url.clone())
-                    .body(body)
-                    .headers(headers)
-                    .header("Cookie", cookie)
-                    .send()
-                    .await?
-            }else {
-                self.client
-                    .post(url.clone())
-                    .json(r)
-                    .headers(headers)
-                    .header("Cookie", cookie)
-                    .send()
-                    .await?
-            }
-
+        let is_xml = headers
+            .as_ref()
+            .and_then(|h| h.get("Content-Type"))
+            .map(|v| v == "application/xml")
+            .unwrap_or(false);
+        let mut req_builder = self.client.post(url.clone()).header("Cookie", cookie);
+        if let Some(h) = headers {
+            req_builder = req_builder.headers(h);
         } else {
-            self.client
-                .post(url.clone())
-                .json(r)
-                .header("Content-Type", "application/json")
-                .header("Cookie", cookie)
-                .send()
-                .await?
-        };
+            req_builder = req_builder.header("Content-Type", "application/json");
+        }
+        if is_xml {
+            let val = serde_json::to_value(r)?;
+            let body = if let Some(s) = val.as_str() {
+                s.to_string()
+            } else {
+                serde_json::to_string(r)?
+            };
+            req_builder = req_builder.body(body);
+        } else {
+            req_builder = req_builder.json(r);
+        }
 
-
+        let res = req_builder.send().await?;
 
         match res.error_for_status_ref() {
             Ok(_) => {
@@ -289,49 +282,14 @@ impl QuarkDrive {
 
                 let text = res.text().await?;
                 debug!("{}: {}", url, text);
-                // let res = serde_json::from_str(&res)?;
                 let res = serde_json::from_str::<U>(&text)
                     .map_err(|e| anyhow::anyhow!("Failed to parse JSON response: {}", e))?;
-
-                // let res = ;
-                // let res = res.json::<U>().await?;
                 Ok(Some(res))
             }
             Err(err) => {
                 let err_msg = res.text().await?;
                 debug!(error = %err_msg, url = %url, "request failed");
-                match err.status() {
-                    Some(
-                        _status_code
-                        @
-                        // 4xx
-                        ( StatusCode::REQUEST_TIMEOUT
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::FORBIDDEN
-                        // 5xx
-                        | StatusCode::INTERNAL_SERVER_ERROR
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT),
-                    ) => {
-                        time::sleep(Duration::from_secs(2)).await;
-                        let cookie = self.resolve_cookies().await;
-                        let res = self
-                            .client
-                            .post(url)
-                            .header("Cookie", cookie)
-                            .send()
-                            .await?
-                            .error_for_status()?;
-                        if res.status() == StatusCode::NO_CONTENT {
-                            return Ok(None);
-                        }
-                        self.update_cookie_from_response(&res).await;
-                        let res = res.json::<U>().await?;
-                        Ok(Some(res))
-                    }
-                    _ => Err(err.into()),
-                }
+                Err(err.into())
             }
         }
     }
@@ -384,10 +342,18 @@ impl QuarkDrive {
             )
             .await?
             .context("expect response")?;
-        // Cache md5 values from the response to avoid extra API calls
+        // Cache md5 and valid download URLs to avoid redundant API calls
         for item in &res.data {
             if let Some(ref md5) = item.md5 {
+                if self.md5_cache.len() >= 10_000 {
+                    self.md5_cache.clear();
+                }
                 self.md5_cache.insert(item.fid.clone(), md5.clone());
+            }
+            if !item.download_url.is_empty() && !is_url_expired(&item.download_url) {
+                self.download_url_cache
+                    .insert(item.fid.clone(), item.download_url.clone())
+                    .await;
             }
         }
         Ok(res.into_map())
@@ -397,12 +363,32 @@ impl QuarkDrive {
         self.md5_cache.get(fid).map(|v| v.clone())
     }
 
+    pub async fn invalidate_download_url(&self, fid: &str) {
+        self.download_url_cache.invalidate(fid).await;
+    }
+
     pub async fn get_download_url(&self, fid: &str) -> Result<String> {
         debug!(fid = %fid, "get download url");
-        self.get_download_urls(vec![fid.to_string()]).await?.iter().next()
-            .map(|(_, url)| url.clone())
-            .ok_or_else(|| anyhow::anyhow!("No download URL found for fid: {}", fid))
-
+        if let Some(cached) = self.download_url_cache.get(fid).await {
+            if !is_url_expired(&cached) {
+                return Ok(cached);
+            }
+            self.download_url_cache.invalidate(fid).await;
+        }
+        let drive = self.clone();
+        let fid_owned = fid.to_string();
+        self.download_url_cache
+            .try_get_with(fid_owned.clone(), async move {
+                drive
+                    .get_download_urls(vec![fid_owned.clone()])
+                    .await?
+                    .into_iter()
+                    .next()
+                    .map(|(_, url)| url)
+                    .ok_or_else(|| anyhow::anyhow!("No download URL found for fid: {}", fid_owned))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to get download URL for fid {}: {}", fid, e))
     }
 
     pub async fn get_file_md5(&self, fid: &str) -> Result<Option<String>> {
@@ -427,6 +413,9 @@ impl QuarkDrive {
         let cookie = self.resolve_cookies().await;
         let url = url.into_url()?;
         let res = if let Some((start_pos, size)) = range {
+            if size == 0 {
+                return Ok(Bytes::new());
+            }
             let end_pos = start_pos + size as u64 - 1;
             debug!(url = %url, start = start_pos, end = end_pos, "download file");
             let range = format!("bytes={}-{}", start_pos, end_pos);
@@ -439,13 +428,18 @@ impl QuarkDrive {
                 .error_for_status()?
         } else {
             debug!(url = %url, "download file");
-            self.download_client.get(url).send().await?.error_for_status()?
+            self.download_client
+                .get(url)
+                .header("Cookie", cookie)
+                .send()
+                .await?
+                .error_for_status()?
         };
         self.update_cookie_from_response(&res).await;
         Ok(res.bytes().await?)
     }
 
-    pub async fn remove_file(&self, file_id: &str, trash: bool) -> Result<()> {
+    pub async fn remove_file(&self, file_id: &str, _trash: bool) -> Result<()> {
         // no untrash api in quark
         self.delete_file(file_id).await?;
         Ok(())
@@ -465,7 +459,7 @@ impl QuarkDrive {
             .await?
             .context("expect response")?;
         if res.status != 200 {
-            return Err(anyhow::anyhow!("delete file failed: {}", res.message));
+            return Err(anyhow::anyhow!("rename file failed: {}", res.message));
         }
         Ok(())
     }
@@ -491,7 +485,7 @@ impl QuarkDrive {
             .context("expect response")?;
 
         if res.status != 200 {
-            return Err(anyhow::anyhow!("delete file failed: {}", res.message));
+            return Err(anyhow::anyhow!("move file failed: {}", res.message));
         }
         Ok(())
     }
@@ -539,7 +533,7 @@ impl QuarkDrive {
             .await?
             .context("expect response")?;
         if res.status != 200 {
-            return Err(anyhow::anyhow!("delete file failed: {}", res.message));
+            return Err(anyhow::anyhow!("create folder failed: {}", res.message));
         }
         Ok(())
     }
@@ -554,7 +548,7 @@ impl QuarkDrive {
             .context("expect response")?;
 
         if res.status != 200 {
-            return Err(anyhow::anyhow!("delete file failed: {}", res.message));
+            return Err(anyhow::anyhow!("get quota failed: {}", res.message));
         }
         Ok((
             res.data.use_capacity,
@@ -617,7 +611,7 @@ impl QuarkDrive {
             .context("expect response")?;
 
         if res.status != 200 {
-            return Err(anyhow::anyhow!("delete file failed: {}", res.message));
+            return Err(anyhow::anyhow!("upload pre failed: {}", res.message));
         }
         Ok(res)
     }
@@ -643,7 +637,7 @@ impl QuarkDrive {
             .context("expect response")?;
 
         if res.status != 200 {
-            return Err(anyhow::anyhow!("delete file failed: {}", res.message));
+            return Err(anyhow::anyhow!("upload hash failed: {}", res.message));
         }
         Ok(res)
     }
@@ -729,7 +723,7 @@ impl QuarkDrive {
             .context("expect response")?;
 
         if res.status != 200 {
-            return Err(anyhow::anyhow!("delete file failed: {}", res.message));
+            return Err(anyhow::anyhow!("upload auth failed: {}", res.message));
         }
         Ok(res)
     }
@@ -760,24 +754,27 @@ impl QuarkDrive {
 
         let now = chrono::Utc::now();
         let time_str = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-        //let timestamp = now.timestamp_millis();
 
         // 构建auth_meta字符串
         let auth_meta = format!(
             "POST\n{}\napplication/xml\n{}\nx-oss-callback:{}\nx-oss-date:{}\nx-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit\n/{}/{}?uploadId={}",
             content_md5,
-            &time_str,
+            time_str,
             callback_base64,
-            &time_str,
+            time_str,
             req.bucket,
             req.obj_key,
             req.upload_id
         );
-        let auth_key = self.auth(&req.auth_info, &auth_meta, &req.task_id).await
+        let auth_key = self
+            .auth(&req.auth_info, &auth_meta, &req.task_id)
+            .await
             .map_err(|e| {
                 error!(error = %e, "Failed to authenticate and commit upload");
                 e
-            }).unwrap().data.auth_key;
+            })?
+            .data
+            .auth_key;
 
         let commit_url = format!(
             "https://{}.{}/{}?uploadId={}",
@@ -796,16 +793,12 @@ impl QuarkDrive {
         headers.insert("x-oss-user-agent", HeaderValue::from_str("aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit")?);
         headers.insert("Referer", HeaderValue::from_str(REFERER)?);
 
-        //println!("{:#?}", headers);
-        let _res: EmptyResponse = self.post_request(commit_url, &xml_body, Some(headers)) .await?.context("expect response")?;
+        let _res: EmptyResponse = self.post_request(commit_url, &xml_body, Some(headers)).await?.context("expect response")?;
 
         Ok(())
-
-
-
     }
-    pub async fn finish(&self, obj_key: &str, task_id: &str) -> Result<FinishResponse> {
 
+    pub async fn finish(&self, obj_key: &str, task_id: &str) -> Result<FinishResponse> {
         let req = FinishRequest {
             obj_key: obj_key.to_string(),
             task_id: task_id.to_string(),
@@ -821,19 +814,17 @@ impl QuarkDrive {
             .context("expect response")?;
 
         if res.status != 200 {
-            return Err(anyhow::anyhow!("delete file failed: {}", res.message));
+            return Err(anyhow::anyhow!("upload finish failed: {}", res.message));
         }
-        // // sleep 500 sec for quark drive to process the finish request
-        // time::sleep(Duration::from_secs(500)).await;
         Ok(res)
     }
 
     pub async fn up_part(&self, req: UpPartMethodRequest) -> Result<Option<String>> {
         let oss_url = format!(
-            "https://{}.{}//{}?partNumber={}&uploadId={}",
+            "https://{}.{}/{}?partNumber={}&uploadId={}",
             req.bucket,
             req.upload_url, // 去掉 https://
-            req.obj_key,
+            req.obj_key.trim_start_matches('/'),
             req.part_number,
             req.upload_id
         );
@@ -841,55 +832,34 @@ impl QuarkDrive {
         let res = self
             .client
             .put(url.clone())
-            .header("Authorization", req.auth_key.clone())
-            .header("Content-Type", req.mime_type.clone())
-            .header("x-oss-date", req.utc_time.clone())
-            .header("x-oss-user-agent", "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit")
+            .header("Authorization", req.auth_key)
+            .header("Content-Type", req.mime_type)
+            .header("x-oss-date", req.utc_time)
+            .header(
+                "x-oss-user-agent",
+                "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit",
+            )
             .header("Referer", REFERER)
-            .body(req.part_bytes)
-            .send().await?;
+            .body(Bytes::from(req.part_bytes))
+            .send()
+            .await?;
 
         match res.error_for_status_ref() {
             Ok(_) => {
                 if res.status() == StatusCode::NO_CONTENT {
                     return Ok(None);
                 }
-                let etag = res.headers().get("Etag").unwrap().to_str().unwrap();
-                return Ok(Some(etag.to_string()));
+                let etag = res
+                    .headers()
+                    .get("Etag")
+                    .ok_or_else(|| anyhow::anyhow!("missing Etag header in OSS upload part response"))?
+                    .to_str()?;
+                Ok(Some(etag.to_string()))
             }
             Err(err) => {
                 let err_msg = res.text().await?;
-                debug!(error = %err_msg, url = %url, "request failed");
-                match err.status() {
-                    Some(
-                        _status_code
-                        @
-                        (StatusCode::REQUEST_TIMEOUT
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::INTERNAL_SERVER_ERROR
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT),
-                    ) => {
-                        time::sleep(Duration::from_secs(2)).await;
-                        let res = self
-                            .client
-                            .put(url)
-                            .send()
-                            .await?
-                            .error_for_status()?;
-                        if res.status() == StatusCode::NO_CONTENT {
-                            return Ok(None);
-                        }
-                        let etag = res.headers().get("Etag").unwrap().to_str().unwrap();
-                        Ok(Some(etag.to_string()))
-                    }
-                    // unexpected error
-                    _ => {
-                        debug!(error = %err, "request failed");
-                        Err(err.into())
-                    }
-                }
+                debug!(error = %err_msg, url = %url, "upload part request failed");
+                Err(err.into())
             }
         }
     }
@@ -1022,7 +992,7 @@ mod tests {
         }
         let config = DriveConfig {
             api_base_url: "https://drive.quark.cn".to_string(),
-            cookie: cookie,
+            cookie,
             cookie_file: None,
         };
         let drive = QuarkDrive::new(config).unwrap();
@@ -1079,6 +1049,23 @@ mod tests {
     }
 
     // --- md5_cache unit tests ---
+
+    #[tokio::test]
+    async fn test_download_url_cache_hit_and_invalidate() {
+        let drive = create_test_drive();
+        let fid = "fid_cached_1";
+        let url = "https://example.com/file?Expires=4102444800".to_string();
+        drive
+            .download_url_cache
+            .insert(fid.to_string(), url.clone())
+            .await;
+
+        let got = drive.get_download_url(fid).await.unwrap();
+        assert_eq!(got, url);
+
+        drive.invalidate_download_url(fid).await;
+        assert!(drive.download_url_cache.get(fid).await.is_none());
+    }
 
     #[test]
     fn test_md5_cache_miss() {
@@ -1216,16 +1203,16 @@ mod tests {
         if !tested {
             for dir in root_files.list.iter().filter(|f| f.dir).take(3) {
                 let (sub, _) = drive.get_files_by_pdir_fid(&dir.fid, 1, 10).await.unwrap();
-                if let Some(sub) = sub {
-                    if let Some(f) = sub.list.iter().find(|f| f.file && f.size > 0) {
-                        let md5 = drive.get_file_md5(&f.fid).await.unwrap();
-                        eprintln!("File: {}/{}, MD5: {:?}", dir.file_name, f.file_name, md5);
-                        if let Some(md5) = md5 {
-                            assert_eq!(md5.len(), 32, "MD5 hex should be 32 chars");
-                            tested = true;
-                        }
-                        break;
+                if let Some(sub) = sub
+                    && let Some(f) = sub.list.iter().find(|f| f.file && f.size > 0)
+                {
+                    let md5 = drive.get_file_md5(&f.fid).await.unwrap();
+                    eprintln!("File: {}/{}, MD5: {:?}", dir.file_name, f.file_name, md5);
+                    if let Some(md5) = md5 {
+                        assert_eq!(md5.len(), 32, "MD5 hex should be 32 chars");
+                        tested = true;
                     }
+                    break;
                 }
                 if tested { break; }
             }
@@ -1251,12 +1238,12 @@ mod tests {
         if file_fid.is_none() {
             for dir in root_files.list.iter().filter(|d| d.dir).take(3) {
                 let (sub, _) = drive.get_files_by_pdir_fid(&dir.fid, 1, 10).await.unwrap();
-                if let Some(sub) = sub {
-                    if let Some(f) = sub.list.iter().find(|f| f.file && f.size > 0) {
-                        file_fid = Some(f.fid.clone());
-                        file_name = format!("{}/{}", dir.file_name, f.file_name);
-                        break;
-                    }
+                if let Some(sub) = sub
+                    && let Some(f) = sub.list.iter().find(|f| f.file && f.size > 0)
+                {
+                    file_fid = Some(f.fid.clone());
+                    file_name = format!("{}/{}", dir.file_name, f.file_name);
+                    break;
                 }
             }
         }
@@ -1375,8 +1362,8 @@ mod tests {
         // Verify child is in B, not in A
         let (files_a, _) = drive.get_files_by_pdir_fid(&fid_a, 1, 50).await.unwrap();
         let (files_b, _) = drive.get_files_by_pdir_fid(&fid_b, 1, 50).await.unwrap();
-        assert!(!files_a.as_ref().map_or(false, |f| f.list.iter().any(|f| f.file_name == child_folder)));
-        assert!(files_b.as_ref().map_or(false, |f| f.list.iter().any(|f| f.file_name == child_folder)));
+        assert!(!files_a.as_ref().is_some_and(|f| f.list.iter().any(|f| f.file_name == child_folder)));
+        assert!(files_b.as_ref().is_some_and(|f| f.list.iter().any(|f| f.file_name == child_folder)));
 
         // Cleanup
         drive.remove_file(&child_fid, false).await.unwrap();
@@ -1472,11 +1459,11 @@ mod tests {
         let mut target = None;
         for dir in root_files.list.iter().filter(|f| f.dir).take(5) {
             let (sub, _) = drive.get_files_by_pdir_fid(&dir.fid, 1, 10).await.unwrap();
-            if let Some(sub) = sub {
-                if let Some(f) = sub.list.iter().find(|f| f.file && f.size > 0) {
-                    target = Some((f.fid.clone(), format!("{}/{}", dir.file_name, f.file_name)));
-                    break;
-                }
+            if let Some(sub) = sub
+                && let Some(f) = sub.list.iter().find(|f| f.file && f.size > 0)
+            {
+                target = Some((f.fid.clone(), format!("{}/{}", dir.file_name, f.file_name)));
+                break;
             }
         }
         let (fid, name) = target.expect("Need at least one real file for this test");
@@ -1565,7 +1552,7 @@ mod tests {
 
         // Get fid
         let (files, _) = drive.get_files_by_pdir_fid("0", 1, 500).await.unwrap();
-        let fid = files.as_ref().unwrap().list.iter()
+        let _fid = files.as_ref().unwrap().list.iter()
             .find(|f| f.file_name == folder_name).unwrap().fid.clone();
 
         // Step 2: Try creating folder with same name again

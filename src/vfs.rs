@@ -1,8 +1,9 @@
 use std::fmt::{Debug, Formatter};
-use std::io::{SeekFrom};
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use bytes::{Buf, Bytes, BytesMut};
@@ -32,6 +33,72 @@ use tokio::fs::File;
 use crate::drive::model::{Callback, UpAuthAndCommitRequest, UpPartMethodRequest};
 use tokio::io::AsyncReadExt;
 
+#[derive(Clone, Default)]
+struct UploadTracker {
+    active: Arc<AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+struct UploadGuard {
+    tracker: UploadTracker,
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        if self.tracker.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.tracker.notify.notify_waiters();
+        }
+    }
+}
+
+impl UploadTracker {
+    fn begin(&self) -> UploadGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        UploadGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    async fn wait_all(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining_active = self.active.load(Ordering::SeqCst);
+            if remaining_active == 0 {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                warn!(
+                    remaining = remaining_active,
+                    "shutdown wait timed out with active background uploads"
+                );
+                return;
+            }
+            info!(
+                active = remaining_active,
+                "waiting for background uploads to finish..."
+            );
+            let notified = self.notify.notified();
+            if self.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                let still_active = self.active.load(Ordering::SeqCst);
+                if still_active > 0 {
+                    warn!(
+                        remaining = still_active,
+                        "shutdown wait timed out with active background uploads"
+                    );
+                }
+                return;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct QuarkDriveFileSystem {
     pub(crate) drive: QuarkDrive,
@@ -40,6 +107,7 @@ pub struct QuarkDriveFileSystem {
     /// 因为 dav-server 每个请求都新建一个 DavFile，挂在句柄上会随连接一起丢掉。
     pub(crate) chunk_cache: crate::prefetch::ChunkCache,
     uploading: Arc<DashMap<String, Vec<QuarkFile>>>,
+    upload_tracker: UploadTracker,
     pub(crate) root: PathBuf,
     no_trash: bool,
     read_only: bool,
@@ -64,6 +132,7 @@ impl QuarkDriveFileSystem {
             dir_cache,
             chunk_cache: crate::prefetch::new_chunk_cache(crate::prefetch::DEFAULT_CACHE_BYTES),
             uploading: Arc::new(DashMap::new()),
+            upload_tracker: UploadTracker::default(),
             root,
             no_trash: false,
             read_only: false,
@@ -72,6 +141,10 @@ impl QuarkDriveFileSystem {
             prefer_http_download: false,
             upload_wait_timeout: 280,
         })
+    }
+
+    pub async fn wait_active_uploads(&self, timeout: Duration) {
+        self.upload_tracker.wait_all(timeout).await;
     }
 
     /// 分块预取缓存的上限（字节）。0 = 关掉缓存（每个窗口各拉各的）。
@@ -120,10 +193,10 @@ impl QuarkDriveFileSystem {
     }
 
     fn remove_uploading_file(&self, parent_file_path: &str, file_name: &str) {
-        if let Some(mut files) = self.uploading.get_mut(parent_file_path) {
-            if let Some(index) = files.iter().position(|x| x.file_name == file_name) {
-                files.swap_remove(index);
-            }
+        if let Some(mut files) = self.uploading.get_mut(parent_file_path)
+            && let Some(index) = files.iter().position(|x| x.file_name == file_name)
+        {
+            files.swap_remove(index);
         }
     }
 
@@ -150,7 +223,7 @@ impl QuarkDriveFileSystem {
         }
     }
 
-    async fn get_file(&self, path: PathBuf) -> Result<Option<QuarkFile>, FsError> {
+    pub(crate) async fn get_file(&self, path: PathBuf) -> Result<Option<QuarkFile>, FsError> {
         let file = self.find_in_cache(&path).await?;
         if let Some(file) = file {
             trace!(path = %path.display(), file_id = %file.fid, "file found in cache");
@@ -164,7 +237,7 @@ impl QuarkDriveFileSystem {
 
     pub(crate) async fn get_file_md5_for_path(&self, path: &Path) -> Option<String> {
         let file = self.get_file(path.to_path_buf()).await.ok()??;
-        if file.fid.is_empty() {
+        if file.dir || file.fid.is_empty() {
             return None;
         }
         // Try cached md5 first (populated by get_download_urls during file serving)
@@ -186,6 +259,47 @@ impl QuarkDriveFileSystem {
         }
         self.root.join(rel_path)
     }
+}
+
+fn sanitize_temp_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
+fn compute_seek_pos(current_pos: u64, file_size: u64, pos: SeekFrom) -> Result<u64, FsError> {
+    match pos {
+        SeekFrom::Start(p) => Ok(p),
+        SeekFrom::End(offset) => file_size.checked_add_signed(offset).ok_or(FsError::GeneralFailure),
+        SeekFrom::Current(offset) => {
+            current_pos.checked_add_signed(offset).ok_or(FsError::GeneralFailure)
+        }
+    }
+}
+
+/// 覆写上传完成后删除旧文件并将新临时文件重命名为目标名称，避免上传失败时误删原文件。
+async fn finalize_overwrite(
+    drive: &QuarkDrive,
+    old_fid: &str,
+    new_fid: &str,
+    target_name: &str,
+    no_trash: bool,
+) -> Result<(), FsError> {
+    drive
+        .remove_file(old_fid, !no_trash)
+        .await
+        .map_err(|err| {
+            error!(old_fid = %old_fid, target_name = %target_name, error = %err, "failed to remove old file after overwrite upload");
+            FsError::GeneralFailure
+        })?;
+    drive.rename_file(new_fid, target_name).await.map_err(|err| {
+        error!(new_fid = %new_fid, target_name = %target_name, error = %err, "failed to rename uploaded file into place");
+        FsError::GeneralFailure
+    })?;
+    Ok(())
 }
 
 impl DavFileSystem for QuarkDriveFileSystem {
@@ -220,12 +334,6 @@ impl DavFileSystem for QuarkDriveFileSystem {
                 }
             });
 
-            #[cfg(feature = "local_upload_hash")]
-            if options.write && path.is_file() && sha1.is_none() {
-                if let Ok((_, sha1_val)) = calc_md5_sha1(&path) {
-                    sha1 = Some(sha1_val);
-                }
-            }
             let mut dav_file = if let Some(file) = self.get_file(path.clone()).await? {
                 if options.write && options.create_new {
                     return Err(FsError::Exists);
@@ -240,7 +348,7 @@ impl DavFileSystem for QuarkDriveFileSystem {
                     parent_path.to_path_buf(),
                     // Always start at 0: consume_buf() accumulates the actual bytes written
                     0u64,
-                    sha1,
+                    options.write,
                 )
             } else if options.write && (options.create || options.create_new) {
                 if self.read_only {
@@ -255,9 +363,10 @@ impl DavFileSystem for QuarkDriveFileSystem {
 
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_millis();
 
+                let parent_key = crate::cache::normalize_cache_key(&parent_path.to_string_lossy());
                 let file = QuarkFile {
                     fid: "".to_string(),
                     file_name: name,
@@ -267,25 +376,24 @@ impl DavFileSystem for QuarkDriveFileSystem {
                     status: 1,
                     dir: false,
                     file: true,
-                    content_hash: sha1.clone(),
+                    content_hash: sha1,
                     created_at: now as u64,
                     updated_at: now as u64,
                     download_url: None,
-                    parent_path: Some(parent_path.to_string_lossy().into_owned()),
+                    parent_path: Some(parent_key.clone()),
                 };
 
-                let mut uploading = self.uploading.entry(parent_path.to_str().unwrap().to_string()).or_default();
+                let mut uploading = self.uploading.entry(parent_key).or_default();
                 uploading.push(file.clone());
                 QuarkDavFile::new(
                     self.clone(),
                     file,
                     parent_file.fid,
                     parent_path.to_path_buf(),
-                   // size.unwrap_or(0),
                     // The client will not provide the size of large files,
                     // So the size is calculated uniformly by the post program
                     0u64,
-                    sha1,
+                    true,
                 )
             } else {
                 return Err(FsError::NotFound);
@@ -304,12 +412,11 @@ impl DavFileSystem for QuarkDriveFileSystem {
         let path = self.normalize_dav_path(path);
         debug!(path = %path.display(), "fs: read_dir");
         async move {
-            let files = self.dir_cache.get_or_insert(&path.to_string_lossy())
+            let files = self
+                .dir_cache
+                .get_or_insert(&path.to_string_lossy())
                 .await
-                .ok_or(FsError::NotFound)
-                .and_then(|files| {
-                    Ok(files)
-                })?;
+                .ok_or(FsError::NotFound)?;
 
             // 创建包含结果的向量
             let mut v: Vec<Result<Box<dyn DavDirEntry>, FsError>> = Vec::with_capacity(files.len());
@@ -343,13 +450,17 @@ impl DavFileSystem for QuarkDriveFileSystem {
             }
 
             // if not found in cache, get from uploading files: self.fs.uploading
-            let mut file = self.get_file(path.clone()).await.unwrap_or_else(|_| Option::None);
+            let mut file = self.get_file(path.clone()).await.unwrap_or(None);
             if file.is_none() {
                 let parent_path = path.parent().ok_or(FsError::NotFound)?;
-                file = self.list_uploading_files(parent_path.to_str().unwrap())
-                    .first().cloned();
-
-            };
+                let parent_key = crate::cache::normalize_cache_key(&parent_path.to_string_lossy());
+                if let Some(target_name) = path.file_name().and_then(|n| n.to_str()) {
+                    file = self
+                        .list_uploading_files(&parent_key)
+                        .into_iter()
+                        .find(|f| f.file_name == target_name);
+                }
+            }
 
             let file = file.ok_or(FsError::NotFound)?;
 
@@ -364,7 +475,7 @@ impl DavFileSystem for QuarkDriveFileSystem {
         Box::pin(ready(true))
     }
 
-    fn get_prop(&self, dav_path: &DavPath, prop: dav_server::fs::DavProp) -> FsFuture<Vec<u8>> {
+    fn get_prop(&self, dav_path: &DavPath, prop: dav_server::fs::DavProp) -> FsFuture<'_, Vec<u8>> {
         let path = self.normalize_dav_path(dav_path);
         let prop_name = match prop.prefix.as_ref() {
             Some(prefix) => format!("{}:{}", prefix, prop.name),
@@ -393,7 +504,7 @@ impl DavFileSystem for QuarkDriveFileSystem {
             .boxed()
     }
 
-    fn get_quota(&self) -> FsFuture<(u64, Option<u64>)> {
+    fn get_quota(&self) -> FsFuture<'_, (u64, Option<u64>)> {
         debug!("fs: get_quota");
         async move {
             let (used, total) = self.drive.get_quota().await.map_err(|err| {
@@ -508,7 +619,7 @@ impl DavFileSystem for QuarkDriveFileSystem {
             .boxed()
     }
 
-    fn copy<'a>(&'a self, from_dav: &'a DavPath, to_dav: &'a DavPath) -> FsFuture<'a, ()> {
+    fn copy<'a>(&'a self, _from_dav: &'a DavPath, _to_dav: &'a DavPath) -> FsFuture<'a, ()> {
         // not support by quark api
         async move {
             Err(FsError::NotImplemented)
@@ -541,9 +652,6 @@ impl DavFileSystem for QuarkDriveFileSystem {
                             error!(from = %from.display(), to = %to.display(), error = %err, "rename file failed");
                             FsError::GeneralFailure
                         })?;
-                    // sleep 1s for quark server to update cache
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    self.dir_cache.invalidate_parent(&from).await;
                 } else {
                     return Err(FsError::Forbidden);
                 }
@@ -554,8 +662,9 @@ impl DavFileSystem for QuarkDriveFileSystem {
                     .await?
                     .ok_or(FsError::NotFound)?;
                 is_dir = file.dir;
+                let to_parent = to.parent().ok_or(FsError::NotFound)?;
                 let to_parent_file = self
-                    .get_file(to.parent().unwrap().to_path_buf())
+                    .get_file(to_parent.to_path_buf())
                     .await?
                     .ok_or(FsError::NotFound)?;
                 let new_name = to_dav.file_name();
@@ -567,25 +676,19 @@ impl DavFileSystem for QuarkDriveFileSystem {
                         error!(from = %from.display(), to = %to.display(), error = %err, "move file failed");
                         FsError::GeneralFailure
                     })?;
-                if let Some(to_name) = new_name {
-                    if let Some(from_name) = from_dav.file_name(){
-                        if from_name != to_name {
-                            self.drive.rename_file(&file.fid, to_name)
-                                .await
-                                .map_err(|err| {
-                                    error!(from = %from.display(), to = %to.display(), error = %err, "rename file after move failed");
-                                    FsError::GeneralFailure
-                                })?;
-                        }
-                    }
+                if let Some(to_name) = new_name
+                    && let Some(from_name) = from_dav.file_name()
+                    && from_name != to_name
+                {
+                    self.drive
+                        .rename_file(&file.fid, to_name)
+                        .await
+                        .map_err(|err| {
+                            error!(from = %from.display(), to = %to.display(), error = %err, "rename file after move failed");
+                            FsError::GeneralFailure
+                        })?;
                 }
-                // sleep 1s for quark server to update cache
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                self.dir_cache.invalidate_parent(&from).await;
-                self.dir_cache.invalidate_parent(&to).await;
-
             }
-
 
             // sleep 1s for quark server to update cache
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -607,10 +710,8 @@ struct UploadState {
     buffer: BytesMut,
     chunk_count: u64,
     chunk_size: u64,
-    chunk: u64,
     upload_id: String,
     upload_url: String,
-    sha1: Option<String>,
     task_id: String,
     temp_file_path: String,
     is_finished: bool,
@@ -620,8 +721,6 @@ struct UploadState {
     auth_info: String,
     callback: Option<Callback>,
     is_uploading: bool,
-    flush_count: u32,
-
 }
 
 impl Default for UploadState {
@@ -631,10 +730,8 @@ impl Default for UploadState {
             buffer: BytesMut::new(),
             chunk_count: 0,
             chunk_size: 0,
-            chunk: 1,
             upload_id: String::new(),
             upload_url: "".to_string(),
-            sha1: None,
             task_id: "".to_string(),
             temp_file_path: "".to_string(),
             is_finished: false,
@@ -644,7 +741,6 @@ impl Default for UploadState {
             auth_info: "".to_string(),
             callback: None,
             is_uploading: false,
-            flush_count: 0,
         }
     }
 }
@@ -656,11 +752,31 @@ struct QuarkDavFile {
     parent_dir: PathBuf,
     current_pos: u64,
     upload_state: UploadState,
+    temp_file: Option<File>,
+    is_write_mode: bool,
+    handed_off_to_bg: bool,
     http_download: bool,
     /// 滑动窗口预取器。见 prefetch.rs——单流被夸克压在 10 Mbps，并发能到 300。
     prefetch: Option<crate::prefetch::Prefetcher>,
     md5_ctx: Md5Context,
     sha1_ctx: Sha1,
+}
+
+impl Drop for QuarkDavFile {
+    fn drop(&mut self) {
+        if self.is_write_mode && !self.upload_state.is_finished && !self.handed_off_to_bg {
+            // Windows 上须先释放写句柄才能删除临时文件
+            self.temp_file = None;
+            if !self.upload_state.temp_file_path.is_empty() {
+                let _ = std::fs::remove_file(&self.upload_state.temp_file_path);
+            }
+            if let Some(parent_path) = self.file.parent_path.as_deref() {
+                let parent_key = crate::cache::normalize_cache_key(parent_path);
+                self.fs
+                    .remove_uploading_file(&parent_key, &self.file.file_name);
+            }
+        }
+    }
 }
 
 impl Debug for QuarkDavFile {
@@ -670,6 +786,8 @@ impl Debug for QuarkDavFile {
             .field("parent_file_id", &self.parent_file_id)
             .field("current_pos", &self.current_pos)
             .field("upload_state", &self.upload_state)
+            .field("is_write_mode", &self.is_write_mode)
+            .field("handed_off_to_bg", &self.handed_off_to_bg)
             .finish()
     }
 }
@@ -682,7 +800,7 @@ impl QuarkDavFile {
         parent_file_id: String,
         parent_dir: PathBuf,
         size: u64,
-        sha1: Option<String>,
+        is_write_mode: bool,
     ) -> Self {
         Self {
             fs,
@@ -693,9 +811,11 @@ impl QuarkDavFile {
             prefetch: None,
             upload_state: UploadState {
                 size,
-                sha1,
                 ..Default::default()
             },
+            temp_file: None,
+            is_write_mode,
+            handed_off_to_bg: false,
             http_download: false,
             md5_ctx: Md5Context::new(),
             sha1_ctx: Sha1::default(),
@@ -710,21 +830,49 @@ impl QuarkDavFile {
             self.upload_state.is_uploading = true;
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis();
-            self.upload_state.temp_file_path = format!("/tmp/{}_{}", timestamp, self.file.file_name);
+            let temp_path = std::env::temp_dir().join(format!(
+                "quarkdrive_{}_{}_{}",
+                std::process::id(),
+                timestamp,
+                sanitize_temp_filename(&self.file.file_name)
+            ));
+            let file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&temp_path)
+                .await
+                .map_err(|e| {
+                    error!(path = %temp_path.display(), error = %e, "failed to create temp file");
+                    FsError::GeneralFailure
+                })?;
+            self.temp_file = Some(file);
+            self.upload_state.temp_file_path = temp_path.to_string_lossy().into_owned();
         }
         Ok(true)
     }
 
     async fn do_flush(&mut self) -> Result<(), FsError> {
+        // 先将内存缓冲中剩余的数据刷入临时文件并关闭写句柄
+        self.consume_buf().await?;
+        if let Some(mut f) = self.temp_file.take() {
+            f.flush().await.map_err(|e| {
+                error!(file_name = %self.file.file_name, error = %e, "flush temp file failed");
+                FsError::GeneralFailure
+            })?;
+        }
         let size = self.upload_state.size;
 
         // Compute final SHA-1 and MD5 (all data has been written)
         let sha1 = format!("{:x}", self.sha1_ctx.clone().finalize());
         let md5 = format!("{:x}", self.md5_ctx.clone().compute());
 
-        // If old file exists, compare hash before deleting
+        // If old file exists, compare hash before overwriting.
+        // We do NOT delete old_fid until the new file upload finishes safely.
+        let mut old_fid: Option<String> = None;
+        let mut upload_name = self.file.file_name.clone();
         if !self.file.fid.is_empty() {
             // Fetch the cloud file's MD5 via download API and compare
             match self.fs.drive.get_file_md5(&self.file.fid).await {
@@ -751,28 +899,39 @@ impl QuarkDavFile {
                 self.after_flush().await?;
                 return Ok(());
             }
-            // Content is different, now delete old file before uploading
-            if let Err(err) = self.fs.drive
-                .remove_file(&self.file.fid, !self.fs.no_trash).await
-            {
-                error!(file_name = %self.file.file_name, error = %err,
-                       "delete file before upload failed");
-            }
+            let ts_millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            old_fid = Some(self.file.fid.clone());
+            upload_name = format!(".{}.quarkdrive_tmp_{}", self.file.file_name, ts_millis);
         }
 
         // up_pre
         let res = self
             .fs
             .drive
-            .up_pre(&self.file.file_name, size, &self.parent_file_id)
+            .up_pre(&upload_name, size, &self.parent_file_id)
             .await
             .map_err(|err| {
                 error!(file_name = %self.file.file_name, error = %err, "create file with proof failed");
                 FsError::GeneralFailure
             })?;
 
+        let new_fid = res.data.fid.clone();
         if res.data.finish {
             // 秒传
+            if let Some(ref old) = old_fid {
+                finalize_overwrite(
+                    &self.fs.drive,
+                    old,
+                    &new_fid,
+                    &self.file.file_name,
+                    self.fs.no_trash,
+                )
+                .await?;
+            }
+            self.file.fid = new_fid;
             self.upload_state.is_finished = true;
             self.after_flush().await?;
             return Ok(());
@@ -788,16 +947,28 @@ impl QuarkDavFile {
                 .to_string();
         self.upload_state.bucket = res.data.bucket;
         self.upload_state.obj_key = res.data.obj_key;
-        if res.data.format_type != "" {
+        if !res.data.format_type.is_empty() {
             self.upload_state.mime_type = res.data.format_type;
         }
 
-        self.file.fid = res.data.fid.clone();
+        self.file.fid = new_fid.clone();
 
+        if size > 0 && res.metadata.part_size == 0 {
+            error!(file_name = %self.file.file_name, "upload pre returned zero part_size");
+            return Err(FsError::GeneralFailure);
+        }
         self.upload_state.chunk_size = res.metadata.part_size;
-        let chunk_count =
-            size / res.metadata.part_size + if size % res.metadata.part_size != 0 { 1 } else { 0 };
+        let chunk_count = if size == 0 {
+            1
+        } else {
+            size.div_ceil(res.metadata.part_size)
+        };
         self.upload_state.chunk_count = chunk_count;
+        let concurrency = if chunk_count <= 1 {
+            1
+        } else {
+            (res.metadata.part_thread as usize).clamp(1, 4)
+        };
         let Some(upload_id) = res.data.upload_id else {
             error!("create file with proof failed: missing upload_id");
             return Err(FsError::GeneralFailure);
@@ -811,6 +982,16 @@ impl QuarkDavFile {
             FsError::GeneralFailure
         })?;
         if res.data.finish {
+            if let Some(ref old) = old_fid {
+                finalize_overwrite(
+                    &self.fs.drive,
+                    old,
+                    &new_fid,
+                    &self.file.file_name,
+                    self.fs.no_trash,
+                )
+                .await?;
+            }
             self.upload_state.is_finished = true;
             self.after_flush().await?;
             return Ok(());
@@ -821,111 +1002,226 @@ impl QuarkDavFile {
         let drive = self.fs.drive.clone();
         let upload_state = self.upload_state.clone();
         let file_name = self.file.file_name.clone();
-        let parent_path = self.file.parent_path.as_ref().unwrap().clone();
+        let parent_path = self
+            .file
+            .parent_path
+            .as_ref()
+            .ok_or(FsError::GeneralFailure)?
+            .clone();
+        let parent_path = crate::cache::normalize_cache_key(&parent_path);
         let parent_dir = self.parent_dir.clone();
         let fs = self.fs.clone();
+        let no_trash = self.fs.no_trash;
+        let _upload_guard = self.fs.upload_tracker.begin();
 
+        self.handed_off_to_bg = true;
         let handle = tokio::spawn(async move {
-            // upload chunks
-            let chunk_size = upload_state.chunk_size as usize;
-            let temp_path = &upload_state.temp_file_path;
-            let file = File::open(temp_path).await.map_err(|err| {
-                error!(file_name = %file_name, error = %err, "open temp file failed");
-                FsError::GeneralFailure
-            })?;
-            let mut file = tokio::io::BufReader::new(file);
-            let chunk_count = upload_state.chunk_count;
-            let mut etags = vec![String::new(); chunk_count as usize];
+            let _upload_guard = _upload_guard;
+            let temp_path = upload_state.temp_file_path.clone();
+            let upload_result: Result<(), FsError> = async {
+                let chunk_size = upload_state.chunk_size as usize;
+                let chunk_count = upload_state.chunk_count;
+                let mut etags = vec![String::new(); chunk_count as usize];
 
-            let mime_type = &upload_state.mime_type;
-            let obj_key = &upload_state.obj_key;
-            let bucket = &upload_state.bucket;
-            let task_id = &upload_state.task_id;
-            let upload_id = &upload_state.upload_id;
-            let upload_url = &upload_state.upload_url;
+                let mime_type = upload_state.mime_type.clone();
+                let obj_key = upload_state.obj_key.clone();
+                let bucket = upload_state.bucket.clone();
+                let task_id = upload_state.task_id.clone();
+                let upload_id = upload_state.upload_id.clone();
+                let upload_url = upload_state.upload_url.clone();
+                let auth_info = upload_state.auth_info.clone();
 
-            for chunk_idx in 1..=chunk_count {
-                let bytes_to_read = if chunk_idx == chunk_count {
-                    let remaining_bytes = upload_state.size as usize - ((chunk_idx - 1) as usize * chunk_size);
-                    std::cmp::min(remaining_bytes, chunk_size)
-                } else {
-                    chunk_size
-                };
-                let mut buf = vec![0u8; bytes_to_read];
-                file.read_exact(&mut buf).await.map_err(|e| {
-                    error!(file_name = %file_name, error = %e, "read temp file failed");
-                    FsError::GeneralFailure
-                })?;
-                let now: chrono::DateTime<chrono::Utc> = chrono::Utc::now();
-                let utc_time = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-                let auth_meta = drive.up_part_auth_meta(mime_type, &utc_time, bucket, obj_key, chunk_idx as u32, upload_id).await.map_err(|err| {
-                    error!(file_name = %file_name, error = %err, "get upload part auth meta failed");
-                    FsError::GeneralFailure
-                })?;
-                let auth_info = &upload_state.auth_info;
-                let auth_res = drive.auth(auth_info, &auth_meta, task_id).await.map_err(|err| {
-                    error!(file_name = %file_name, error = %err, "auth upload part failed");
-                    FsError::GeneralFailure
-                })?;
-                let up_req = UpPartMethodRequest {
-                    auth_key: auth_res.data.auth_key,
-                    mime_type: upload_state.mime_type.clone(),
-                    utc_time,
-                    bucket: bucket.clone(),
-                    upload_url: upload_url.clone(),
-                    obj_key: obj_key.clone(),
-                    part_number: chunk_idx as u32,
-                    upload_id: upload_id.to_string(),
-                    part_bytes: buf,
-                };
-                let res = drive.up_part(up_req).await.map_err(|err| {
-                    error!(file_name = %file_name, error = %err, "upload chunk failed");
-                    FsError::GeneralFailure
-                })?;
-                let etag_from_up_part = res.unwrap();
-                if etag_from_up_part == "finish" {
-                    // cleanup
-                    if tokio::fs::metadata(temp_path).await.is_ok() {
-                        let _ = tokio::fs::remove_file(temp_path).await;
+                let mut early_finished = false;
+                if upload_state.size == 0 {
+                    let utc_time = chrono::Utc::now()
+                        .format("%a, %d %b %Y %H:%M:%S GMT")
+                        .to_string();
+                    let auth_meta = drive
+                        .up_part_auth_meta(&mime_type, &utc_time, &bucket, &obj_key, 1, &upload_id)
+                        .await
+                        .map_err(|err| {
+                            error!(file_name = %file_name, error = %err, "get upload part auth meta failed");
+                            FsError::GeneralFailure
+                        })?;
+                    let auth_res = drive.auth(&auth_info, &auth_meta, &task_id).await.map_err(|err| {
+                        error!(file_name = %file_name, error = %err, "auth upload part failed");
+                        FsError::GeneralFailure
+                    })?;
+                    let up_req = UpPartMethodRequest {
+                        auth_key: auth_res.data.auth_key,
+                        mime_type: mime_type.clone(),
+                        utc_time,
+                        bucket: bucket.clone(),
+                        upload_url: upload_url.clone(),
+                        obj_key: obj_key.clone(),
+                        part_number: 1,
+                        upload_id: upload_id.clone(),
+                        part_bytes: Vec::new(),
+                    };
+                    let res = drive.up_part(up_req).await.map_err(|err| {
+                        error!(file_name = %file_name, error = %err, "upload empty file chunk failed");
+                        FsError::GeneralFailure
+                    })?;
+                    let etag = res.ok_or_else(|| {
+                        error!(file_name = %file_name, "upload empty file chunk missing etag");
+                        FsError::GeneralFailure
+                    })?;
+                    if etag == "finish" {
+                        early_finished = true;
+                    } else {
+                        etags[0] = etag;
                     }
-                    fs.remove_uploading_file(&parent_path, &file_name);
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    fs.dir_cache.invalidate(parent_dir.as_path()).await;
-                    return Ok(());
+                } else {
+                    let file = File::open(&temp_path).await.map_err(|err| {
+                        error!(file_name = %file_name, error = %err, "open temp file failed");
+                        FsError::GeneralFailure
+                    })?;
+                    let mut file = tokio::io::BufReader::new(file);
+                    let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+                    let mut join_set = tokio::task::JoinSet::new();
+
+                    for chunk_idx in 1..=chunk_count {
+                        // 先拿并发许可再读盘，将内存占用严格限制在 concurrency 个分块内
+                        let permit = sem.clone().acquire_owned().await.map_err(|err| {
+                            error!(file_name = %file_name, error = %err, "upload semaphore closed");
+                            FsError::GeneralFailure
+                        })?;
+                        let remaining_bytes =
+                            upload_state.size - ((chunk_idx - 1) * chunk_size as u64);
+                        let bytes_to_read =
+                            std::cmp::min(remaining_bytes, chunk_size as u64) as usize;
+                        let mut buf = vec![0u8; bytes_to_read];
+                        if let Err(e) = file.read_exact(&mut buf).await {
+                            error!(file_name = %file_name, error = %e, "read temp file failed");
+                            join_set.abort_all();
+                            return Err(FsError::GeneralFailure);
+                        }
+
+                        let drive = drive.clone();
+                        let file_name = file_name.clone();
+                        let mime_type = mime_type.clone();
+                        let obj_key = obj_key.clone();
+                        let bucket = bucket.clone();
+                        let task_id = task_id.clone();
+                        let upload_id = upload_id.clone();
+                        let upload_url = upload_url.clone();
+                        let auth_info = auth_info.clone();
+
+                        join_set.spawn(async move {
+                            let _permit = permit;
+                            let utc_time = chrono::Utc::now()
+                                .format("%a, %d %b %Y %H:%M:%S GMT")
+                                .to_string();
+                            let auth_meta = drive
+                                .up_part_auth_meta(
+                                    &mime_type,
+                                    &utc_time,
+                                    &bucket,
+                                    &obj_key,
+                                    chunk_idx as u32,
+                                    &upload_id,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    error!(file_name = %file_name, chunk_idx = chunk_idx, error = %err, "get upload part auth meta failed");
+                                    FsError::GeneralFailure
+                                })?;
+                            let auth_res = drive
+                                .auth(&auth_info, &auth_meta, &task_id)
+                                .await
+                                .map_err(|err| {
+                                    error!(file_name = %file_name, chunk_idx = chunk_idx, error = %err, "auth upload part failed");
+                                    FsError::GeneralFailure
+                                })?;
+                            let up_req = UpPartMethodRequest {
+                                auth_key: auth_res.data.auth_key,
+                                mime_type,
+                                utc_time,
+                                bucket,
+                                upload_url,
+                                obj_key,
+                                part_number: chunk_idx as u32,
+                                upload_id,
+                                part_bytes: buf,
+                            };
+                            let res = drive.up_part(up_req).await.map_err(|err| {
+                                error!(file_name = %file_name, chunk_idx = chunk_idx, error = %err, "upload chunk failed");
+                                FsError::GeneralFailure
+                            })?;
+                            let etag = res.ok_or_else(|| {
+                                error!(file_name = %file_name, chunk_idx = chunk_idx, "upload chunk missing etag");
+                                FsError::GeneralFailure
+                            })?;
+                            Ok::<(usize, String), FsError>((chunk_idx as usize - 1, etag))
+                        });
+                    }
+
+                    while let Some(joined) = join_set.join_next().await {
+                        match joined {
+                            Ok(Ok((idx, etag))) => {
+                                if etag == "finish" {
+                                    join_set.abort_all();
+                                    early_finished = true;
+                                    break;
+                                }
+                                etags[idx] = etag;
+                            }
+                            Ok(Err(e)) => {
+                                join_set.abort_all();
+                                return Err(e);
+                            }
+                            Err(e) => {
+                                error!(file_name = %file_name, error = %e, "upload chunk task panicked");
+                                join_set.abort_all();
+                                return Err(FsError::GeneralFailure);
+                            }
+                        }
+                    }
                 }
-                etags[(chunk_idx - 1) as usize] = etag_from_up_part;
+
+                if !early_finished {
+                    let callback = upload_state.callback.clone().ok_or_else(|| {
+                        error!(file_name = %file_name, "missing upload callback");
+                        FsError::GeneralFailure
+                    })?;
+                    let commit_req = UpAuthAndCommitRequest {
+                        md5s: etags,
+                        callback,
+                        bucket,
+                        obj_key: obj_key.clone(),
+                        upload_id,
+                        auth_info,
+                        task_id: task_id.clone(),
+                        upload_url,
+                    };
+                    drive.up_auth_and_commit(commit_req).await.map_err(|err| {
+                        error!(file_name = %file_name, error = %err, "commit upload failed");
+                        FsError::GeneralFailure
+                    })?;
+                    drive.finish(&obj_key, &task_id).await.map_err(|err| {
+                        error!(file_name = %file_name, error = %err, "finish upload failed");
+                        FsError::GeneralFailure
+                    })?;
+                }
+
+                if let Some(ref old) = old_fid {
+                    finalize_overwrite(&drive, old, &new_fid, &file_name, no_trash).await?;
+                }
+                Ok(())
             }
+            .await;
 
-            // commit
-            let callback = upload_state.callback.clone().unwrap();
-            let commit_req = UpAuthAndCommitRequest {
-                md5s: etags,
-                callback,
-                bucket: bucket.clone(),
-                obj_key: obj_key.clone(),
-                upload_id: upload_id.clone(),
-                auth_info: upload_state.auth_info.clone(),
-                task_id: task_id.clone(),
-                upload_url: upload_url.clone(),
-            };
-            drive.up_auth_and_commit(commit_req).await.map_err(|err| {
-                error!(file_name = %file_name, error = %err, "commit upload failed");
-                FsError::GeneralFailure
-            })?;
-            drive.finish(obj_key, task_id).await.map_err(|err| {
-                error!(file_name = %file_name, error = %err, "finish upload failed");
-                FsError::GeneralFailure
-            })?;
-
-            // cleanup
-            if tokio::fs::metadata(temp_path).await.is_ok() {
-                let _ = tokio::fs::remove_file(temp_path).await;
+            // 无论上传成功或失败，均清理临时文件与 uploading 占位记录
+            if !temp_path.is_empty() && tokio::fs::metadata(&temp_path).await.is_ok() {
+                let _ = tokio::fs::remove_file(&temp_path).await;
             }
             fs.remove_uploading_file(&parent_path, &file_name);
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            fs.dir_cache.invalidate(parent_dir.as_path()).await;
+            if upload_result.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                fs.dir_cache.invalidate(parent_dir.as_path()).await;
+            }
 
-            Ok::<(), FsError>(())
+            upload_result
         });
 
         // Wait for upload to complete, but return early if upload_wait_timeout is reached
@@ -958,286 +1254,72 @@ impl QuarkDavFile {
         }
 
         self.upload_state = UploadState::default();
-        Ok(())
-    }
-
-
-    async fn upload_mini_byte_file(&mut self) -> Result<(), FsError> {
-        // Empty file MD5
-        let empty_md5 = "d41d8cd98f00b204e9800998ecf8427e";
-
-        // If old file exists, compare hash before deleting
-        if !self.file.fid.is_empty() {
-            match self.fs.drive.get_file_md5(&self.file.fid).await {
-                Ok(Some(cloud_md5)) if cloud_md5.eq_ignore_ascii_case(empty_md5) => {
-                    debug!(file_name = %self.file.file_name,
-                           "skip uploading: empty file content hash unchanged");
-                    self.upload_state.is_finished = true;
-                    self.after_flush().await?;
-                    return Ok(());
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    debug!(file_name = %self.file.file_name, error = %err,
-                           "failed to get cloud file md5, proceeding with upload");
-                }
-            }
-            // Content is different, now delete old file before uploading
-            if let Err(err) = self.fs.drive
-                .remove_file(&self.file.fid, !self.fs.no_trash).await
-            {
-                error!(file_name = %self.file.file_name, error = %err,
-                       "delete file before upload failed");
-            }
-        }
-
-        // pre -> hash -> commit -> finish
-        // up_pre
-        let res = self
-            .fs
-            .drive
-            .up_pre(&self.file.file_name, 0, &self.parent_file_id)
-            .await
-            .map_err(|err| {
-                error!(file_name = %self.file.file_name, error = %err, "create file with proof failed");
-                FsError::GeneralFailure
-            })?;
-
-        if res.data.finish {
-            // 秒传
-            self.upload_state.is_finished = true;
-            self.after_flush().await?;
-            return Ok(());
-        }
-        self.upload_state.auth_info = res.data.auth_info;
-        self.upload_state.callback = Some(res.data.callback.clone());
-        self.upload_state.task_id = res.data.task_id.clone();
-        self.upload_state.upload_url =
-            res.data.upload_url
-                .strip_prefix("https://")
-                .or_else(|| res.data.upload_url.strip_prefix("http://"))
-                .unwrap_or(&res.data.upload_url)
-                .to_string();
-        self.upload_state.bucket = res.data.bucket;
-        self.upload_state.obj_key = res.data.obj_key;
-        if res.data.format_type != "" {
-            self.upload_state.mime_type = res.data.format_type;
-        }
-
-        self.file.fid = res.data.fid.clone();
-
-        self.upload_state.chunk_size = 0;
-        let chunk_count = 1 ;
-        self.upload_state.chunk_count = chunk_count;
-        let Some(upload_id) = res.data.upload_id else {
-            error!("create file with proof failed: missing upload_id");
-            return Err(FsError::GeneralFailure);
-        };
-        self.upload_state.upload_id = upload_id;
-
-        // unHash
-        let md5 = "d41d8cd98f00b204e9800998ecf8427e";
-        let sha1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
-        let task_id = self.upload_state.task_id.clone();
-        let res = self.fs.drive.up_hash(&md5, &sha1, &task_id).await.map_err(|err| {
-            error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "hash file failed");
-            FsError::GeneralFailure
-        })?;
-        if res.data.finish {
-            self.upload_state.is_finished = true;
-            self.after_flush().await?;
-            return Ok(());
-        }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        self.upload_state.temp_file_path = format!("./temp/{}_{}", timestamp, self.file.file_name);
-
-        // 创建一个空白文件txt
-        let empty_file_content = b"";
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(&self.upload_state.temp_file_path)
-            .await
-            .map_err(|e| {
-                error!(file_name = %self.file.file_name, error = %e, "failed to create temp file");
-                FsError::GeneralFailure
-            })?;
-        file.write_all(empty_file_content).await.map_err(|e| {
-            error!(file_name = %self.file.file_name, error = %e, "write to temp file failed");
-            FsError::GeneralFailure
-        })?;
-        file.flush().await.map_err(|e| {
-            error!(file_name = %self.file.file_name, error = %e, "flush temp file failed");
-            FsError::GeneralFailure
-        })?;
-        self.upload_chunk().await?;
-        self.after_flush().await?;
-
+        self.upload_state.is_finished = true;
         Ok(())
     }
 
 
     async fn consume_buf(&mut self) -> Result<(), FsError> {
+        if self.upload_state.buffer.is_empty() {
+            return Ok(());
+        }
         let temp_path = self.upload_state.temp_file_path.clone();
-        let mut md5_ctx = self.md5_ctx.clone();
-        let mut sha1_ctx = self.sha1_ctx.clone();
-        let bytes = self.upload_state.buffer.split().freeze().to_vec();
-        // 写入临时文件
-        self.upload_state.size = self.upload_state.size + bytes.len() as u64;
-        if let Some(parent) = std::path::Path::new(&temp_path).parent() {
-            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+        let bytes = self.upload_state.buffer.split().freeze();
+        self.upload_state.size += bytes.len() as u64;
+
+        if self.temp_file.is_none() {
+            if let Some(parent) = std::path::Path::new(&temp_path).parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(e) = tokio::fs::create_dir_all(parent).await
+            {
                 error!("create_dir_all failed: {}, path: {:?}", e, parent);
             }
+            let file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(true)
+                .open(&temp_path)
+                .await
+                .map_err(|e| {
+                    error!("failed to open file: {}, {}", temp_path, e);
+                    FsError::GeneralFailure
+                })?;
+            self.temp_file = Some(file);
         }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(true)
-            .open(&temp_path)
-            .await
-            .map_err(|e| {
-                error!("failed to open file: {}, {}", temp_path, e);
+
+        if let Some(ref mut file) = self.temp_file {
+            file.write_all(&bytes).await.map_err(|e| {
+                error!(file_name = %self.file.file_name, error = %e, "write to temp file failed");
                 FsError::GeneralFailure
             })?;
-        file.write_all(&bytes).await.map_err(|e| {
-            error!(file_name = %self.file.file_name, error = %e, "write to temp file failed");
-            FsError::GeneralFailure
-        })?;
-        file.flush().await.map_err(|e| {
-            error!(file_name = %self.file.file_name, error = %e, "flush temp file failed");
-            FsError::GeneralFailure
-        })?;
-        // 更新哈希
-        md5_ctx.consume(&bytes);
-        sha1_ctx.update(&bytes);
-        // 保存回结构体
-        self.md5_ctx = md5_ctx;
-        self.sha1_ctx = sha1_ctx;
-        Ok(())
-    }
-
-    async fn upload_chunk(&mut self) -> Result<(), FsError> {
-
-        let chunk_size = self.upload_state.chunk_size as usize;
-        let temp_path = &self.upload_state.temp_file_path;
-        let file = File::open(temp_path).await.map_err(|err| {
-            error!(file_name = %self.file.file_name, error = %err, "open temp file failed");
-            FsError::GeneralFailure
-        })?;
-        let mut file = tokio::io::BufReader::new(file);
-        let chunk_count = self.upload_state.chunk_count;
-        // 定义一个字符串数组，size = chunk_count
-        let mut etags = vec![String::new(); chunk_count as usize];
-        // 分块上传文件,将temp_path目录所在文件,切成chunk_count块，每块大小 chunk_size，分块上传文件到夸克网盘
-        // auth
-        let mime_type = &self.upload_state.mime_type;
-        let obj_key = &self.upload_state.obj_key;
-        let bucket = &self.upload_state.bucket;
-        let task_id = &self.upload_state.task_id;
-        let upload_id = &self.upload_state.upload_id;
-        let upload_url = &self.upload_state.upload_url;
-
-        for chunk_idx in 1..= chunk_count {
-
-            let bytes_to_read = if chunk_idx == chunk_count {
-                // 最后一块可能小于 chunk_size
-                let remaining_bytes = self.upload_state.size as usize - ((chunk_idx - 1) as usize * chunk_size);
-                std::cmp::min(remaining_bytes, chunk_size)
-            } else {
-                chunk_size
-            };
-            let mut buf = vec![0u8; bytes_to_read]; // 创建指定大小的缓冲区
-            file.read_exact(&mut buf).await.map_err(|e| {
-                error!(file_name = %self.file.file_name, error = %e, "read temp file failed");
-                FsError::GeneralFailure
-            })?;
-            let now: chrono::DateTime<chrono::Utc> = chrono::Utc::now();
-            // RFC1123 格式
-            let utc_time = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-            let auth_meta = self.fs.drive.up_part_auth_meta(mime_type, &utc_time, bucket, obj_key, chunk_idx as u32, upload_id).await.map_err(|err| {
-                error!(file_name = %self.file.file_name, error = %err, "get upload part auth meta failed");
-                FsError::GeneralFailure
-            })?;
-            let auth_info = &self.upload_state.auth_info;
-
-            let auth_res = self.fs.drive.auth(auth_info, &auth_meta, task_id).await.map_err(|err| {
-                error!(file_name = %self.file.file_name, error = %err, "auth upload part failed");
-                FsError::GeneralFailure
-            })?;
-
-
-            let auth_key = auth_res.data.auth_key;
-
-            let up_req = UpPartMethodRequest {
-                auth_key: auth_key.clone(),
-                mime_type: self.upload_state.mime_type.clone(),
-                utc_time: utc_time.clone(),
-                bucket: bucket.clone(),
-                upload_url: upload_url.clone(),
-                obj_key: obj_key.clone(),
-                part_number: chunk_idx as u32,
-                upload_id: upload_id.to_string(),
-                part_bytes: buf,
-            };
-
-            let res = self.fs.drive.up_part(up_req).await.map_err(|err| {
-                error!(file_name = %self.file.file_name, error = %err, "upload chunk failed");
-                FsError::GeneralFailure
-            })?;
-            let etag_from_up_part = res.unwrap();
-            // 检查是否提前完成
-            if etag_from_up_part == "finish" {
-                return Ok(());
-            }
-            etags[(chunk_idx - 1) as usize] = etag_from_up_part;
-            // self.upload_state.chunk += 1;
         }
-        let callback = self.upload_state.callback.clone().unwrap();
-
-        let auth_info = &self.upload_state.auth_info;
-        let commit_req = UpAuthAndCommitRequest{
-            md5s: etags.clone(),
-            callback: callback,
-            bucket: bucket.clone(),
-            obj_key: obj_key.clone(),
-            upload_id: upload_id.clone(),
-            auth_info: auth_info.clone(),
-            task_id: task_id.clone(),
-            upload_url: upload_url.clone(),
-        };
-        // commit
-        self.fs.drive.up_auth_and_commit(commit_req).await.map_err(|err| {
-            error!(file_name = %self.file.file_name, error = %err, "commit upload failed");
-            FsError::GeneralFailure
-        })?;
-        // finish upload
-        self.fs.drive.finish(&obj_key, &task_id).await.map_err(|err| {
-            error!(file_name = %self.file.file_name, error = %err, "finish upload failed");
-            FsError::GeneralFailure
-        })?;
-
+        self.md5_ctx.consume(&bytes);
+        self.sha1_ctx.update(&bytes);
         Ok(())
     }
 
     async fn delete_temp_file(&self) -> Result<(), FsError> {
         let temp_path = &self.upload_state.temp_file_path;
-        if tokio::fs::metadata(temp_path).await.is_ok() {
-            if let Err(err) = tokio::fs::remove_file(temp_path).await {
-                error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "remove temp file failed");
-            }
+        if temp_path.is_empty() {
+            return Ok(());
+        }
+        if tokio::fs::metadata(temp_path).await.is_ok()
+            && let Err(err) = tokio::fs::remove_file(temp_path).await
+        {
+            error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "remove temp file failed");
         }
         Ok(())
     }
 
     async fn after_flush(&mut self) -> Result<(), FsError> {
+        self.temp_file = None;
         self.delete_temp_file().await?;
-        let parent_path = self.file.parent_path.as_ref().unwrap().as_str();
-        self.fs.remove_uploading_file(parent_path, &self.file.file_name);
+        if let Some(parent_path) = self.file.parent_path.as_deref() {
+            let parent_key = crate::cache::normalize_cache_key(parent_path);
+            self.fs.remove_uploading_file(&parent_key, &self.file.file_name);
+        }
         self.upload_state = UploadState::default();
-        // sleep 1s for quark server to update cache
+        // sleep 2s for quark server to update cache
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         self.fs.dir_cache.invalidate(self.parent_dir.as_path()).await;
         Ok(())
@@ -1262,23 +1344,28 @@ impl DavFile for QuarkDavFile {
             .boxed()
     }
 
-    fn redirect_url(&mut self) -> FsFuture<Option<String>> {
+    fn redirect_url(&mut self) -> FsFuture<'_, Option<String>> {
         debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: redirect_url");
         async move {
             if self.file.fid.is_empty() {
                 return Err(FsError::NotFound);
             }
-            let download_url = self.fs.drive.get_download_url(&self.file.fid).await.unwrap();
+            let download_url = self
+                .fs
+                .drive
+                .get_download_url(&self.file.fid)
+                .await
+                .map_err(|err| {
+                    error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "get redirect download url failed");
+                    FsError::GeneralFailure
+                })?;
 
-            return Ok(Some(download_url));
-
+            Ok(Some(download_url))
         }
             .boxed()
     }
 
-
-
-    fn seek(&mut self, pos: SeekFrom) -> FsFuture<u64> {
+    fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
         debug!(
             file_id = %self.file.fid,
             file_name = %self.file.file_name,
@@ -1286,11 +1373,7 @@ impl DavFile for QuarkDavFile {
             "file: seek"
         );
         async move {
-            let new_pos = match pos {
-                SeekFrom::Start(pos) => pos,
-                SeekFrom::End(pos) => (self.file.size as i64 + pos) as u64,
-                SeekFrom::Current(size) => self.current_pos + size as u64,
-            };
+            let new_pos = compute_seek_pos(self.current_pos, self.file.size, pos)?;
             self.current_pos = new_pos;
             Ok(new_pos)
         }
@@ -1298,25 +1381,27 @@ impl DavFile for QuarkDavFile {
     }
 
     /// write file : open -> metadata -> flush -> write_buf/write_byte -> flush
-    fn write_buf(&mut self, buf: Box<dyn bytes::Buf + Send>) -> FsFuture<()>{
+    fn write_buf(&mut self, buf: Box<dyn bytes::Buf + Send>) -> FsFuture<'_, ()> {
         debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: write_buf");
         async move {
             if self.prepare_for_upload().await? {
                 self.upload_state.buffer.put(buf);
-                self.consume_buf().await?;
+                let flush_threshold = self.fs.upload_buffer_size.max(64 * 1024);
+                if self.upload_state.buffer.len() >= flush_threshold {
+                    self.consume_buf().await?;
+                }
             }
             Ok(())
         }
             .boxed()
     }
 
-
-    fn write_bytes(&mut self, buf: bytes::Bytes) -> FsFuture<()> {
+    fn write_bytes(&mut self, buf: bytes::Bytes) -> FsFuture<'_, ()> {
         let buf: Box<dyn Buf + Send> = Box::new(buf);
         self.write_buf(buf)
     }
 
-    fn read_bytes(&mut self, count: usize) -> FsFuture<Bytes> {
+    fn read_bytes(&mut self, count: usize) -> FsFuture<'_, Bytes> {
         debug!(
             file_id = %self.file.fid,
             file_name = %self.file.file_name,
@@ -1330,13 +1415,16 @@ impl DavFile for QuarkDavFile {
                 // upload in progress
                 return Err(FsError::NotFound);
             }
+            if count == 0 || self.current_pos >= self.file.size {
+                return Ok(Bytes::new());
+            }
             // 检查现有 URL 是否有效
             let is_valid = self.file.download_url.as_ref()
                 .map(|url| !is_url_expired(url))
                 .unwrap_or(false);
 
             if !is_valid {
-                let new_url = self.get_download_url().await.unwrap();
+                let new_url = self.get_download_url().await?;
                 self.file.download_url = Some(new_url);
             }
             let download_url = match self.file.download_url.as_ref() {
@@ -1396,15 +1484,23 @@ impl DavFile for QuarkDavFile {
                     Ok(content)
                 }
                 _ => {
-                    // 预取落空就退回原来那条路：慢，但能播完。上游偶发 5xx、直链
-                    // 正好在窗口中途过期都会走到这里，为一次抖动整个断流不值得。
+                    // 预取落空就退回原来那条路：先失效旧直链并尝试刷新一次，
+                    // 避免因直链提前过期导致反复失败。
                     warn!(pos = pos, "prefetch miss, falling back to direct range read");
                     self.prefetch = None;
-                    let fallback_url = self.file.download_url.clone().unwrap_or_default();
+                    self.fs.drive.invalidate_download_url(&self.file.fid).await;
+                    let fallback_url = match self.get_download_url().await {
+                        Ok(u) => {
+                            self.file.download_url = Some(u.clone());
+                            u
+                        }
+                        Err(_) => self.file.download_url.clone().unwrap_or_default(),
+                    };
+                    let fallback_count = std::cmp::min(count as u64, size - pos) as usize;
                     let content = self
                         .fs
                         .drive
-                        .download(fallback_url, Some((pos, count)))
+                        .download(fallback_url, Some((pos, fallback_count)))
                         .await
                         .map_err(|_| FsError::NotFound)?;
                     self.current_pos += content.len() as u64;
@@ -1415,62 +1511,31 @@ impl DavFile for QuarkDavFile {
             .boxed()
     }
 
-    fn flush(&mut self) -> FsFuture<()> {
+    fn flush(&mut self) -> FsFuture<'_, ()> {
         debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: flush");
         async move {
-            // if self.upload_state.flush_count >=1 {
-            //     // maybe zero byte file, try to upload again
-            //     // TODO :
-            //     // How to judge if a file is zero byte?
-            //     // now it is not working
-            //     // self.upload_mini_byte_file().await?;
-            //     // return Ok(());
-            // }
-
-            if !self.upload_state.is_uploading {
-                debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: flush - no temp file path");
-                self.upload_state.flush_count = self.upload_state.flush_count + 1;
+            if !self.is_write_mode || self.upload_state.is_finished {
+                debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: flush - skipped");
                 return Ok(());
             }
 
-            if self.upload_state.is_finished {
-                debug!(file_id = %self.file.fid, file_name = %self.file.file_name, "file: flush - already finished");
-                return Ok(());
-            }
             let res = self.do_flush().await;
             if let Err(err) = res {
                 error!(file_id = %self.file.fid, file_name = %self.file.file_name, error = %err, "file: flush failed");
-                self.after_flush().await?;
+                if !self.handed_off_to_bg {
+                    self.after_flush().await?;
+                }
                 return Err(err);
             }
             Ok(())
         }.boxed()
-
     }
 }
 
 
 
 fn is_url_expired(url: &str) -> bool {
-    if let Ok(oss_url) = ::url::Url::parse(url) {
-        let expires = oss_url.query_pairs().find_map(|(k, v)| {
-            if k == "Expires" {
-                if let Ok(expires) = v.parse::<u64>() {
-                    return Some(expires);
-                }
-            }
-            None
-        });
-        if let Some(expires) = expires {
-            let current_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("Time went backwards")
-                .as_secs();
-            // 预留 1 分钟
-            return current_ts + 60 >= expires;
-        }
-    }
-    false
+    crate::drive::is_url_expired(url)
 }
 
 #[cfg(test)]
@@ -1557,5 +1622,42 @@ mod tests {
         let url = "https://example.com/file?Expires=not_a_number";
         // Non-numeric Expires should not cause a panic, returns false
         assert!(!is_url_expired(url));
+    }
+
+    #[test]
+    fn test_sanitize_temp_filename() {
+        assert_eq!(sanitize_temp_filename("normal.mp4"), "normal.mp4");
+        assert_eq!(sanitize_temp_filename(r"a/b\c:d*e?f"), "a_b_c_d_e_f");
+        assert_eq!(sanitize_temp_filename("x\"<y>|z"), "x__y__z");
+    }
+
+    #[test]
+    fn test_compute_seek_pos_start_current_end() {
+        assert_eq!(compute_seek_pos(10, 100, SeekFrom::Start(42)).unwrap(), 42);
+        assert_eq!(compute_seek_pos(10, 100, SeekFrom::Current(5)).unwrap(), 15);
+        assert_eq!(compute_seek_pos(10, 100, SeekFrom::Current(-10)).unwrap(), 0);
+        assert_eq!(compute_seek_pos(10, 100, SeekFrom::End(-20)).unwrap(), 80);
+        assert_eq!(compute_seek_pos(10, 100, SeekFrom::End(0)).unwrap(), 100);
+        assert!(compute_seek_pos(5, 100, SeekFrom::Current(-6)).is_err());
+        assert!(compute_seek_pos(0, 100, SeekFrom::End(-101)).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_upload_tracker_waits_for_guard_drop() {
+        let tracker = UploadTracker::default();
+        let guard = tracker.begin();
+        let tracker_clone = tracker.clone();
+        let waiter = tokio::spawn(async move {
+            tracker_clone.wait_all(Duration::from_secs(2)).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished());
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

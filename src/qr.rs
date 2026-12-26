@@ -103,6 +103,16 @@ pub fn render_qr_terminal(url: &str) -> anyhow::Result<String> {
     Ok(rendered)
 }
 
+pub fn render_qr_svg(url: &str) -> anyhow::Result<String> {
+    let code = qrcode::QrCode::new(url.as_bytes()).context("failed to encode QR code")?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(220, 220)
+        .quiet_zone(true)
+        .build();
+    Ok(svg)
+}
+
 pub fn format_cookie_map(cookies: &BTreeMap<String, String>) -> String {
     cookies
         .iter()
@@ -242,19 +252,20 @@ impl QrLoginClient {
                 .with_context(|| format!("failed to GET {}", current_url))?;
 
             for value in res.headers().get_all(reqwest::header::SET_COOKIE) {
-                if let Ok(raw) = value.to_str() {
-                    if let Some((k, v)) = crate::cookie::parse_set_cookie(raw) {
-                        debug!(cookie_key = %k, "collected cookie during ticket exchange");
-                        cookies.insert(k, v);
-                    }
+                if let Ok(raw) = value.to_str()
+                    && let Some((k, v)) = crate::cookie::parse_set_cookie(raw)
+                {
+                    debug!(cookie_key = %k, "collected cookie during ticket exchange");
+                    cookies.insert(k, v);
                 }
             }
 
-            if res.status().is_redirection() && hop < max_hops {
-                if let Some(loc) = res.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
-                    current_url = current_url.join(loc)?;
-                    continue;
-                }
+            if res.status().is_redirection()
+                && hop < max_hops
+                && let Some(loc) = res.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+            {
+                current_url = current_url.join(loc)?;
+                continue;
             }
 
             return Ok(res);
@@ -386,6 +397,14 @@ mod tests {
         let rendered = render_qr_terminal(&url).unwrap();
         assert!(!rendered.is_empty());
         assert!(rendered.lines().count() > 5);
+    }
+
+    #[test]
+    fn test_render_qr_svg() {
+        let url = build_qr_url("tok123");
+        let svg = render_qr_svg(&url).unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("</svg>"));
     }
 
     #[test]

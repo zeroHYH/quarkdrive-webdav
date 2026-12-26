@@ -1,6 +1,5 @@
-use std::env;
 use std::path::PathBuf;
-use std::sync::{Arc};
+use std::sync::Arc;
 use std::time::Duration;
 use anyhow::bail;
 use clap::{Parser, Subcommand};
@@ -160,6 +159,9 @@ enum QrCommand {
 }
 
 pub fn start_periodic_invalidate(cache: Arc<Cache>, secs: u64) {
+    if secs == 0 {
+        return;
+    }
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(secs));
         loop {
@@ -178,6 +180,10 @@ pub fn start_periodic_cookie_refresh(drive: QuarkDrive, secs: u64) {
         let mut first = true;
         loop {
             ticker.tick().await;
+            if !drive.has_cookie() {
+                debug!("skipping cookie keep-alive: no cookie loaded yet");
+                continue;
+            }
             match drive.keep_alive().await {
                 Ok(()) => {
                     if first {
@@ -201,15 +207,15 @@ pub fn start_periodic_cookie_refresh(drive: QuarkDrive, secs: u64) {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
-    if env::var("RUST_LOG").is_err() {
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         if opt.debug {
-            unsafe { env::set_var("RUST_LOG", "quarkdrive_webdav=debug,reqwest=debug"); }
+            EnvFilter::new("quarkdrive_webdav=debug,reqwest=debug")
         } else {
-            unsafe { env::set_var("RUST_LOG", "quarkdrive_webdav=info,reqwest=warn"); }
+            EnvFilter::new("quarkdrive_webdav=info,reqwest=warn")
         }
-    }
+    });
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(env_filter)
         .with_timer(tracing_subscriber::fmt::time::time())
         .init();
 
@@ -293,6 +299,18 @@ async fn main() -> anyhow::Result<()> {
         (None, None) => None,
         _ => bail!("tls-cert and tls-key must be specified together."),
     };
+    if tls_config.is_some() {
+        bail!("Built-in TLS (--tls-cert/--tls-key) is not yet implemented; please use a reverse proxy (e.g., Caddy or Nginx) for HTTPS.");
+    }
+    if opt.no_trash {
+        warn!("--no-trash is ignored: QuarkDrive API always deletes via /file/delete");
+    }
+    if opt.prefer_http_download {
+        warn!("--prefer-http-download is currently a no-op and kept only for CLI compatibility");
+    }
+    if opt.no_self_upgrade {
+        warn!("--no-self-upgrade is a no-op and kept only for CLI compatibility");
+    }
     let drive = QuarkDrive::new(drive_config)?;
     let mut fs = QuarkDriveFileSystem::new(drive, opt.root, opt.cache_size, opt.cache_ttl)?;
     fs.set_no_trash(opt.no_trash)
@@ -305,8 +323,24 @@ async fn main() -> anyhow::Result<()> {
     let cache = Arc::new(fs.dir_cache.clone());
     start_periodic_invalidate(cache.clone(), opt.refresh_cache_secs_interval);
     start_periodic_cookie_refresh(fs.drive.clone(), opt.cookie_refresh_interval);
+    if auth_user.is_none()
+        && !matches!(opt.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+    {
+        warn!(
+            host = %opt.host,
+            "WebDAV server started without Basic Auth (-U/-W); protect all routes including /_qr with -U/-W or an authenticating reverse proxy"
+        );
+    }
     let fs_for_browser = fs.clone();
+    let fs_for_shutdown = fs.clone();
     let strip_prefix = opt.strip_prefix.clone();
+    let qr_path = match strip_prefix.as_deref() {
+        Some(p) if !p.trim_end_matches('/').is_empty() && p.trim_end_matches('/') != "/" => {
+            format!("{}/_qr", p.trim_end_matches('/'))
+        }
+        _ => "/_qr".to_string(),
+    };
+    info!(path = %qr_path, "web QR hot-reload endpoint enabled");
     let mut dav_server_builder = DavHandler::builder()
         .filesystem(Box::new(fs))
         .locksystem(MemLs::new())
@@ -329,14 +363,19 @@ async fn main() -> anyhow::Result<()> {
         port: opt.port,
         auth_user,
         auth_password,
-        tls_config,
         handler: dav_server,
         fs: fs_for_browser,
         strip_prefix,
+        qr_sessions: Arc::new(dashmap::DashMap::new()),
     };
 
     #[cfg(not(unix))]
-    server.serve().await?;
+    {
+        server.serve().await?;
+        fs_for_shutdown
+            .wait_active_uploads(Duration::from_secs(30))
+            .await;
+    }
     #[cfg(unix)]
     {
         let signals = Signals::new([SIGHUP])?;
@@ -344,6 +383,9 @@ async fn main() -> anyhow::Result<()> {
         let signals_task = tokio::spawn(handle_signals(signals, cache));
 
         server.serve().await?;
+        fs_for_shutdown
+            .wait_active_uploads(Duration::from_secs(30))
+            .await;
 
         // Terminate the signal stream.
         handle.close();

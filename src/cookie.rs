@@ -42,10 +42,11 @@ pub fn parse_set_cookie(header_val: &str) -> Option<(String, String)> {
 
     for attr in segments {
         let attr = attr.trim();
-        if let Some((k, v)) = attr.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("max-age") && v.trim() == "0" {
-                return None;
-            }
+        if let Some((k, v)) = attr.split_once('=')
+            && k.trim().eq_ignore_ascii_case("max-age")
+            && v.trim() == "0"
+        {
+            return None;
         }
     }
 
@@ -60,12 +61,12 @@ pub fn parse_set_cookie(header_val: &str) -> Option<(String, String)> {
 
 /// 将 Cookie 文本原子写入文件（Unix 下收紧权限为 `0600`）。
 pub async fn save_raw_to_file(path: &Path, content: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("failed to create cookie directory: {}", parent.display()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("failed to create cookie directory: {}", parent.display()))?;
     }
 
     let mut tmp_name = path
@@ -147,31 +148,60 @@ impl CookieStore {
         cli_cookie: Option<String>,
         cookie_file: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
-        if let Some(ref path) = cookie_file {
-            if path.exists() {
-                let content = tokio::fs::read_to_string(path)
-                    .await
-                    .with_context(|| format!("failed to read cookie file: {}", path.display()))?;
-                if !content.trim().is_empty() {
-                    info!(path = %path.display(), "loaded quark cookie from file");
-                    return Ok(Self::from_raw(&content, cookie_file));
-                }
+        if let Some(ref path) = cookie_file
+            && path.exists()
+        {
+            let content = tokio::fs::read_to_string(path)
+                .await
+                .with_context(|| format!("failed to read cookie file: {}", path.display()))?;
+            if !content.trim().is_empty() {
+                info!(path = %path.display(), "loaded quark cookie from file");
+                return Ok(Self::from_raw(&content, cookie_file));
             }
         }
 
-        if let Some(raw) = cli_cookie {
-            if !raw.trim().is_empty() {
-                let store = Self::from_raw(&raw, cookie_file.clone());
-                if cookie_file.is_some() {
-                    store.persist().await?;
-                }
-                return Ok(store);
+        if let Some(raw) = cli_cookie
+            && !raw.trim().is_empty()
+        {
+            let store = Self::from_raw(&raw, cookie_file.clone());
+            if cookie_file.is_some() {
+                store.persist().await?;
             }
+            return Ok(store);
+        }
+
+        if let Some(ref path) = cookie_file {
+            warn!(
+                path = %path.display(),
+                "cookie file not found or empty; starting with empty cookie store, open /_qr to scan QR code"
+            );
+            return Ok(Self::from_map(Arc::new(DashMap::new()), cookie_file));
         }
 
         anyhow::bail!(
-            "No Quark cookie provided. Specify --quark-cookie / QUARK_COOKIE, or run `quarkdrive-webdav qr login --cookie-file <PATH>` to sign in."
+            "No Quark cookie provided. Specify --quark-cookie / QUARK_COOKIE, --cookie-file / QUARK_COOKIE_FILE (then visit /_qr), or run `quarkdrive-webdav qr login --cookie-file <PATH>` to sign in."
         );
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// 用新的 Cookie 映射整体替换内存中的 Cookie；若配置了持久化文件则返回 `Ok(true)`。
+    pub async fn replace_all(
+        &self,
+        new_cookies: &std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<bool> {
+        self.inner.clear();
+        for (k, v) in new_cookies {
+            self.inner.insert(k.clone(), v.clone());
+        }
+        if self.file_path.is_some() {
+            self.persist().await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn map(&self) -> Arc<DashMap<String, String>> {
@@ -235,10 +265,10 @@ impl CookieStore {
             return;
         }
         info!(keys = ?changed, "quark cookie refreshed from response");
-        if self.file_path.is_some() {
-            if let Err(e) = self.persist().await {
-                warn!(error = %e, "failed to persist refreshed quark cookie");
-            }
+        if self.file_path.is_some()
+            && let Err(e) = self.persist().await
+        {
+            warn!(error = %e, "failed to persist refreshed quark cookie");
         }
     }
 }
@@ -365,6 +395,50 @@ mod tests {
         assert_eq!(
             reloaded.format_cookie_header(),
             "__pus=p1; __puus=from_refresh"
+        );
+
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn test_replace_all_and_missing_cookie_file() {
+        let path = unique_temp_path("missing_cookie.txt");
+        let _ = tokio::fs::remove_file(&path).await;
+
+        // 仅提供不存在的 cookie_file 时允许以空 CookieStore 启动（供 /_qr 扫码填充）
+        let store = CookieStore::load_or_init(None, Some(path.clone()))
+            .await
+            .unwrap();
+        assert!(store.is_empty());
+
+        let mut new_map = std::collections::BTreeMap::new();
+        new_map.insert("__puus".to_string(), "scanned_puus".to_string());
+        new_map.insert("__pus".to_string(), "scanned_pus".to_string());
+        let persisted = store.replace_all(&new_map).await.unwrap();
+        assert!(persisted);
+        assert!(!store.is_empty());
+        assert_eq!(
+            store.format_cookie_header(),
+            "__pus=scanned_pus; __puus=scanned_puus"
+        );
+
+        let reloaded = CookieStore::load_or_init(None, Some(path.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded.format_cookie_header(),
+            "__pus=scanned_pus; __puus=scanned_puus"
+        );
+
+        // 既无 cli_cookie 也无 cookie_file 时必须报错
+        assert!(CookieStore::load_or_init(None, None).await.is_err());
+
+        // 无持久化文件时 replace_all 返回 Ok(false)
+        let mem_only = CookieStore::from_raw("old=1", None);
+        assert!(!mem_only.replace_all(&new_map).await.unwrap());
+        assert_eq!(
+            mem_only.format_cookie_header(),
+            "__pus=scanned_pus; __puus=scanned_puus"
         );
 
         let _ = tokio::fs::remove_file(&path).await;

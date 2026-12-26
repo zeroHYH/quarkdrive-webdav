@@ -3,7 +3,9 @@ use std::io;
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use anyhow::Result;
+use dashmap::DashMap;
 use dav_server::{body::Body, DavConfig, DavHandler};
 use headers::{authorization::Basic, Authorization, HeaderMapExt};
 use hyper::service::Service;
@@ -22,10 +24,35 @@ pub struct WebDavServer {
     pub port: u16,
     pub auth_user: Option<String>,
     pub auth_password: Option<String>,
-    pub tls_config: Option<(PathBuf, PathBuf)>,
     pub handler: DavHandler,
     pub fs: QuarkDriveFileSystem,
     pub strip_prefix: Option<String>,
+    pub qr_sessions: Arc<DashMap<String, String>>,
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 impl WebDavServer {
@@ -41,32 +68,43 @@ impl WebDavServer {
             handler: self.handler.clone(),
             fs: self.fs.clone(),
             strip_prefix: self.strip_prefix.clone(),
+            qr_sessions: self.qr_sessions.clone(),
         };
 
         let listener = TcpListener::bind(&addr).await?;
         info!("listening on http://{}", listener.local_addr()?);
 
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+
         loop {
-            let (tcp, _) = listener.accept().await?;
-            let io = TokioIo::new(tcp);
-            let make_svc = make_svc.clone();
-
-            tokio::spawn(async move {
-                let service = match make_svc.call(()).await {
-                    Ok(service) => service,
-                    Err(_) => return,
-                };
-
-                if let Err(e) = auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(io, service)
-                    .await
-                {
-                    error!("HTTP serve error: {}", e);
+            tokio::select! {
+                _ = &mut shutdown => {
+                    info!("shutdown signal received, stopping WebDAV server");
+                    break;
                 }
-            });
+                accept_res = listener.accept() => {
+                    let (tcp, _) = accept_res?;
+                    let io = TokioIo::new(tcp);
+                    let make_svc = make_svc.clone();
+
+                    tokio::spawn(async move {
+                        let service = match make_svc.call(()).await {
+                            Ok(service) => service,
+                            Err(_) => return,
+                        };
+
+                        if let Err(e) = auto::Builder::new(TokioExecutor::new())
+                            .serve_connection(io, service)
+                            .await
+                        {
+                            error!("HTTP serve error: {}", e);
+                        }
+                    });
+                }
+            }
         }
 
-        // 循环会持续运行，实际不会到达这里
         Ok(())
     }
 }
@@ -78,6 +116,224 @@ pub struct QuarkDriveWebDav {
     handler: DavHandler,
     fs: QuarkDriveFileSystem,
     strip_prefix: Option<String>,
+    qr_sessions: Arc<DashMap<String, String>>,
+}
+
+fn normalized_strip_prefix(strip_prefix: Option<&str>) -> &str {
+    strip_prefix
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty() && *p != "/")
+        .unwrap_or("")
+}
+
+fn matches_strip_prefix(req_path: &str, strip_prefix: Option<&str>) -> bool {
+    let prefix = normalized_strip_prefix(strip_prefix);
+    if prefix.is_empty() {
+        return true;
+    }
+    req_path == prefix || req_path.starts_with(&format!("{}/", prefix))
+}
+
+fn qr_subpath<'a>(req_path: &'a str, strip_prefix: Option<&str>) -> Option<&'a str> {
+    if !matches_strip_prefix(req_path, strip_prefix) {
+        return None;
+    }
+    let prefix = normalized_strip_prefix(strip_prefix);
+    let rel = if prefix.is_empty() {
+        req_path
+    } else {
+        req_path.strip_prefix(prefix)?
+    };
+    match rel {
+        "/_qr" | "/_qr/" => Some(""),
+        "/_qr/status" => Some("status"),
+        "/_qr/generate" => Some("generate"),
+        "/_qr/poll" => Some("poll"),
+        _ => None,
+    }
+}
+
+async fn read_body_limited(mut body: hyper::body::Incoming, max_bytes: usize) -> Result<Vec<u8>, ()> {
+    use hyper::body::Body as _;
+    let mut out = Vec::new();
+    while let Some(frame_res) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let frame = frame_res.map_err(|_| ())?;
+        if let Some(data) = frame.data_ref() {
+            if out.len() + data.len() > max_bytes {
+                return Err(());
+            }
+            out.extend_from_slice(data);
+        }
+    }
+    Ok(out)
+}
+
+fn json_response(status: hyper::StatusCode, value: serde_json::Value) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .body(Body::from(value.to_string()))
+        .unwrap()
+}
+
+fn render_qr_page_html(base_prefix: &str) -> String {
+    let qr_base = format!("{}/_qr", base_prefix);
+    let home_href = if base_prefix.is_empty() {
+        "/".to_string()
+    } else {
+        format!("{}/", base_prefix)
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuarkDrive WebDAV - 扫码更新 Cookie</title>
+<style>
+* {{ margin: 0; padding: 0; box-sizing: border-box; }}
+body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f5f5; color: #222; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px; }}
+.card {{ background: #fff; border-radius: 12px; padding: 28px 24px; max-width: 420px; width: 100%; box-shadow: 0 2px 12px rgba(0,0,0,0.08); text-align: center; }}
+h1 {{ font-size: 20px; margin-bottom: 12px; }}
+.status {{ font-size: 14px; padding: 10px 12px; border-radius: 8px; margin-bottom: 18px; background: #f3f4f6; color: #374151; }}
+.status.ok {{ background: #ecfdf5; color: #065f46; }}
+.status.warn {{ background: #fef3c7; color: #92400e; }}
+.status.err {{ background: #fee2e2; color: #991b1b; }}
+button {{ background: #2563eb; color: #fff; border: none; border-radius: 8px; padding: 10px 20px; font-size: 15px; cursor: pointer; }}
+button:disabled {{ background: #93c5fd; cursor: not-allowed; }}
+#qr-box {{ margin: 18px auto 12px; display: flex; justify-content: center; }}
+#qr-box svg {{ width: 220px; height: 220px; border: 1px solid #eee; border-radius: 8px; }}
+.hint {{ font-size: 13px; color: #666; margin-top: 8px; word-break: break-all; }}
+.links {{ margin-top: 18px; font-size: 13px; }}
+.links a {{ color: #2563eb; text-decoration: none; }}
+.links a:hover {{ text-decoration: underline; }}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>QuarkDrive 扫码热更新 Cookie</h1>
+  <div id="health" class="status">正在检测当前登录状态...</div>
+  <button id="btn-gen" type="button">生成登录二维码</button>
+  <div id="qr-box"></div>
+  <div id="qr-msg" class="hint"></div>
+  <div id="qr-link" class="hint"></div>
+  <div class="links"><a href="{home_href}">返回文件列表</a></div>
+</div>
+<script>
+const QR_BASE = {qr_base_json};
+let pollTimer = null;
+function fmtSize(n) {{
+  const u = ['B','KB','MB','GB','TB'];
+  let i = 0, v = n || 0;
+  while (v >= 1024 && i < u.length - 1) {{ v /= 1024; i++; }}
+  return v.toFixed(i === 0 ? 0 : 1) + ' ' + u[i];
+}}
+async function checkStatus() {{
+  const el = document.getElementById('health');
+  try {{
+    const r = await fetch(QR_BASE + '/status', {{ cache: 'no-store' }});
+    const d = await r.json();
+    if (d.valid) {{
+      el.className = 'status ok';
+      el.textContent = 'Cookie 有效 · 已用 ' + fmtSize(d.used) + ' / 总计 ' + fmtSize(d.total);
+    }} else if (!d.has_cookie) {{
+      el.className = 'status warn';
+      el.textContent = '尚未配置 Cookie，请点击下方按钮扫码登录';
+    }} else {{
+      el.className = 'status err';
+      el.textContent = 'Cookie 可能已失效：' + (d.message || '请重新扫码');
+    }}
+  }} catch (e) {{
+    el.className = 'status err';
+    el.textContent = '状态检测失败：' + e;
+  }}
+}}
+async function pollToken(token) {{
+  const msg = document.getElementById('qr-msg');
+  try {{
+    const r = await fetch(QR_BASE + '/poll', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ token }}),
+      cache: 'no-store'
+    }});
+    const d = await r.json();
+    if (d.status === 'pending') {{
+      msg.textContent = '等待手机夸克 App 扫码...';
+    }} else if (d.status === 'scanned') {{
+      msg.textContent = '已扫码，请在手机夸克 App 上点击确认登录...';
+    }} else if (d.status === 'confirmed') {{
+      clearInterval(pollTimer);
+      pollTimer = null;
+      msg.textContent = d.persisted
+        ? '更新成功！新 Cookie 已热加载并写入持久化文件（共 ' + d.cookie_count + ' 项）。'
+        : '更新成功！新 Cookie 已热加载到内存（未配置 --cookie-file，重启后会失效）。';
+      document.getElementById('btn-gen').disabled = false;
+      checkStatus();
+    }} else if (d.status === 'expired') {{
+      clearInterval(pollTimer); pollTimer = null;
+      msg.textContent = '二维码已过期，请重新生成。';
+      document.getElementById('btn-gen').disabled = false;
+    }} else if (d.status === 'cancelled') {{
+      clearInterval(pollTimer); pollTimer = null;
+      msg.textContent = '已在手机端取消登录。';
+      document.getElementById('btn-gen').disabled = false;
+    }} else {{
+      clearInterval(pollTimer); pollTimer = null;
+      msg.textContent = '登录失败：' + (d.message || d.status);
+      document.getElementById('btn-gen').disabled = false;
+    }}
+  }} catch (e) {{
+    msg.textContent = '轮询出错：' + e;
+  }}
+}}
+document.getElementById('btn-gen').addEventListener('click', async () => {{
+  if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
+  const btn = document.getElementById('btn-gen');
+  const box = document.getElementById('qr-box');
+  const msg = document.getElementById('qr-msg');
+  const link = document.getElementById('qr-link');
+  btn.disabled = true;
+  box.innerHTML = '';
+  link.textContent = '';
+  msg.textContent = '正在获取二维码...';
+  try {{
+    const r = await fetch(QR_BASE + '/generate', {{ method: 'POST', cache: 'no-store' }});
+    const d = await r.json();
+    if (!r.ok || !d.token) {{
+      msg.textContent = '获取失败：' + (d.message || r.status);
+      btn.disabled = false;
+      return;
+    }}
+    box.innerHTML = d.qr_svg;
+    msg.textContent = '请使用手机夸克 App 扫描二维码';
+    link.textContent = d.qr_url;
+    btn.disabled = false;
+    pollTimer = setInterval(() => pollToken(d.token), 2000);
+  }} catch (e) {{
+    msg.textContent = '请求失败：' + e;
+    btn.disabled = false;
+  }}
+}});
+checkStatus();
+</script>
+</body>
+</html>"#,
+        home_href = html_escape(&home_href),
+        qr_base_json = serde_json::to_string(&qr_base).unwrap_or_else(|_| "\"/_qr\"".to_string()),
+    )
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
 }
 
 impl QuarkDriveWebDav {
@@ -85,10 +341,10 @@ impl QuarkDriveWebDav {
         if req.method() != Method::GET {
             return false;
         }
-        if let Some(accept) = req.headers().get("accept") {
-            if let Ok(accept_str) = accept.to_str() {
-                return accept_str.contains("text/html");
-            }
+        if let Some(accept) = req.headers().get("accept")
+            && let Ok(accept_str) = accept.to_str()
+        {
+            return accept_str.contains("text/html");
         }
         false
     }
@@ -124,13 +380,23 @@ impl QuarkDriveWebDav {
         &self,
         req_path: &str,
     ) -> Option<Response<Body>> {
+        if !matches_strip_prefix(req_path, self.strip_prefix.as_deref()) {
+            return None;
+        }
         let fs_path = self.compute_fs_path(req_path);
-        debug!(req_path = %req_path, fs_path = %fs_path.display(), "browser: checking path");
+        let cache_key = crate::cache::normalize_cache_key(&fs_path.to_string_lossy());
+        if cache_key != "/"
+            && let Ok(Some(entry)) = self.fs.get_file(fs_path.clone()).await
+            && !entry.dir
+        {
+            return None;
+        }
+        debug!(req_path = %req_path, fs_path = %fs_path.display(), cache_key = %cache_key, "browser: checking path");
 
-        let files = self.fs.dir_cache.get_or_insert(&fs_path.to_string_lossy()).await?;
+        let files = self.fs.dir_cache.get_or_insert(&cache_key).await?;
         debug!(req_path = %req_path, count = files.len(), "browser: directory listing");
 
-        let html = render_directory_html(req_path, &files);
+        let html = render_directory_html_with_prefix(req_path, self.strip_prefix.as_deref(), &files);
         Some(
             Response::builder()
                 .status(200)
@@ -138,6 +404,206 @@ impl QuarkDriveWebDav {
                 .body(Body::from(html))
                 .unwrap(),
         )
+    }
+
+    async fn handle_qr_request(
+        &self,
+        method: &Method,
+        subpath: &str,
+        body: hyper::body::Incoming,
+    ) -> Response<Body> {
+        let base_prefix = normalized_strip_prefix(self.strip_prefix.as_deref());
+        match (method, subpath) {
+            (&Method::GET, "") => Response::builder()
+                .status(200)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .body(Body::from(render_qr_page_html(base_prefix)))
+                .unwrap(),
+            (&Method::GET, "status") => {
+                let has_cookie = self.fs.drive.has_cookie();
+                match self.fs.drive.check_health().await {
+                    Ok((used, total)) => json_response(
+                        hyper::StatusCode::OK,
+                        serde_json::json!({
+                            "has_cookie": has_cookie,
+                            "valid": true,
+                            "used": used,
+                            "total": total,
+                            "message": "ok"
+                        }),
+                    ),
+                    Err(e) => json_response(
+                        hyper::StatusCode::OK,
+                        serde_json::json!({
+                            "has_cookie": has_cookie,
+                            "valid": false,
+                            "used": 0,
+                            "total": 0,
+                            "message": e.to_string()
+                        }),
+                    ),
+                }
+            }
+            (&Method::POST, "generate") => {
+                let client = match crate::qr::QrLoginClient::new() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return json_response(
+                            hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({ "message": e.to_string() }),
+                        );
+                    }
+                };
+                let session = match client.generate().await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return json_response(
+                            hyper::StatusCode::BAD_GATEWAY,
+                            serde_json::json!({ "message": e.to_string() }),
+                        );
+                    }
+                };
+                let qr_svg = match crate::qr::render_qr_svg(&session.qr_url) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return json_response(
+                            hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({ "message": e.to_string() }),
+                        );
+                    }
+                };
+                if self.qr_sessions.len() >= 32 {
+                    self.qr_sessions.clear();
+                }
+                self.qr_sessions
+                    .insert(session.token.clone(), session.request_id);
+                json_response(
+                    hyper::StatusCode::OK,
+                    serde_json::json!({
+                        "token": session.token,
+                        "qr_url": session.qr_url,
+                        "qr_svg": qr_svg
+                    }),
+                )
+            }
+            (&Method::POST, "poll") => {
+                let raw = match read_body_limited(body, 4096).await {
+                    Ok(b) => b,
+                    Err(()) => {
+                        return json_response(
+                            hyper::StatusCode::BAD_REQUEST,
+                            serde_json::json!({ "status": "failed", "message": "invalid request body" }),
+                        );
+                    }
+                };
+                #[derive(serde::Deserialize)]
+                struct PollReq {
+                    token: String,
+                }
+                let Ok(req) = serde_json::from_slice::<PollReq>(&raw) else {
+                    return json_response(
+                        hyper::StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "status": "failed", "message": "missing token" }),
+                    );
+                };
+                let Some(request_id) = self.qr_sessions.get(&req.token).map(|v| v.clone()) else {
+                    return json_response(
+                        hyper::StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "status": "expired", "message": "unknown or expired token" }),
+                    );
+                };
+                let client = match crate::qr::QrLoginClient::new() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return json_response(
+                            hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({ "status": "failed", "message": e.to_string() }),
+                        );
+                    }
+                };
+                match client.query(&req.token, &request_id).await {
+                    Ok(crate::qr::QrPollStatus::Pending) => json_response(
+                        hyper::StatusCode::OK,
+                        serde_json::json!({ "status": "pending" }),
+                    ),
+                    Ok(crate::qr::QrPollStatus::Scanned) => json_response(
+                        hyper::StatusCode::OK,
+                        serde_json::json!({ "status": "scanned" }),
+                    ),
+                    Ok(crate::qr::QrPollStatus::Expired) => {
+                        self.qr_sessions.remove(&req.token);
+                        json_response(
+                            hyper::StatusCode::OK,
+                            serde_json::json!({ "status": "expired" }),
+                        )
+                    }
+                    Ok(crate::qr::QrPollStatus::Cancelled) => {
+                        self.qr_sessions.remove(&req.token);
+                        json_response(
+                            hyper::StatusCode::OK,
+                            serde_json::json!({ "status": "cancelled" }),
+                        )
+                    }
+                    Ok(crate::qr::QrPollStatus::Failed { status, message }) => {
+                        self.qr_sessions.remove(&req.token);
+                        json_response(
+                            hyper::StatusCode::OK,
+                            serde_json::json!({
+                                "status": "failed",
+                                "message": format!("status={}: {}", status, message)
+                            }),
+                        )
+                    }
+                    Ok(crate::qr::QrPollStatus::Confirmed(st)) => {
+                        self.qr_sessions.remove(&req.token);
+                        match client.exchange_service_ticket(&st).await {
+                            Ok(cookies) => match self.fs.drive.replace_cookies(&cookies).await {
+                                Ok(persisted) => {
+                                    self.fs.dir_cache.invalidate_all();
+                                    info!(
+                                        cookie_count = cookies.len(),
+                                        persisted = persisted,
+                                        "quark cookie hot-reloaded via /_qr"
+                                    );
+                                    json_response(
+                                        hyper::StatusCode::OK,
+                                        serde_json::json!({
+                                            "status": "confirmed",
+                                            "persisted": persisted,
+                                            "cookie_count": cookies.len()
+                                        }),
+                                    )
+                                }
+                                Err(e) => json_response(
+                                    hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                                    serde_json::json!({
+                                        "status": "failed",
+                                        "message": format!("failed to persist cookie: {}", e)
+                                    }),
+                                ),
+                            },
+                            Err(e) => json_response(
+                                hyper::StatusCode::BAD_GATEWAY,
+                                serde_json::json!({
+                                    "status": "failed",
+                                    "message": format!("ticket exchange failed: {}", e)
+                                }),
+                            ),
+                        }
+                    }
+                    Err(e) => json_response(
+                        hyper::StatusCode::BAD_GATEWAY,
+                        serde_json::json!({ "status": "failed", "message": e.to_string() }),
+                    ),
+                }
+            }
+            _ => Response::builder()
+                .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
+                .header("Cache-Control", "no-store")
+                .body(Body::from("Method Not Allowed"))
+                .unwrap(),
+        }
     }
 }
 
@@ -187,12 +653,43 @@ fn format_timestamp(ts_millis: u64) -> String {
     }
 }
 
+#[cfg(test)]
 fn render_directory_html(req_path: &str, files: &[crate::drive::QuarkFile]) -> String {
+    render_directory_html_with_prefix(req_path, None, files)
+}
+
+fn render_directory_html_with_prefix(
+    req_path: &str,
+    strip_prefix: Option<&str>,
+    files: &[crate::drive::QuarkFile],
+) -> String {
+    let base_prefix = strip_prefix
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty() && *p != "/")
+        .unwrap_or("");
+    let root_href = if base_prefix.is_empty() {
+        "/".to_string()
+    } else {
+        format!("{}/", base_prefix)
+    };
+
     let display_path = percent_decode(req_path);
     let display_path = if display_path.is_empty() || display_path == "/" {
         "/".to_string()
     } else {
         display_path
+    };
+    let rel_display = if !base_prefix.is_empty() {
+        display_path
+            .strip_prefix(base_prefix)
+            .unwrap_or(&display_path)
+    } else {
+        &display_path
+    };
+    let rel_display = if rel_display.is_empty() {
+        "/"
+    } else {
+        rel_display
     };
 
     let req_path_normalized = if req_path.ends_with('/') || req_path.is_empty() {
@@ -202,10 +699,10 @@ fn render_directory_html(req_path: &str, files: &[crate::drive::QuarkFile]) -> S
     };
 
     // Build breadcrumbs
-    let mut breadcrumbs = String::from(r#"<a href="/">根目录</a>"#);
-    if display_path != "/" {
-        let parts: Vec<&str> = display_path.trim_matches('/').split('/').collect();
-        let mut href = String::new();
+    let mut breadcrumbs = format!(r#"<a href="{}">根目录</a>"#, html_escape(&root_href));
+    if rel_display != "/" {
+        let parts: Vec<&str> = rel_display.trim_matches('/').split('/').collect();
+        let mut href = base_prefix.to_string();
         for (i, part) in parts.iter().enumerate() {
             href.push('/');
             href.push_str(&percent_encode_path(part));
@@ -227,13 +724,13 @@ fn render_directory_html(req_path: &str, files: &[crate::drive::QuarkFile]) -> S
     // Separate dirs and files, sort by name
     let mut dirs: Vec<&crate::drive::QuarkFile> = files.iter().filter(|f| f.dir).collect();
     let mut regular_files: Vec<&crate::drive::QuarkFile> = files.iter().filter(|f| f.file).collect();
-    dirs.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
-    regular_files.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    dirs.sort_by_key(|a| a.file_name.to_lowercase());
+    regular_files.sort_by_key(|a| a.file_name.to_lowercase());
 
     let mut rows = String::new();
 
     // Parent directory link
-    if display_path != "/" {
+    if rel_display != "/" {
         rows.push_str(r#"<tr class="parent"><td class="icon">📁</td><td class="name"><a href="../">..</a></td><td class="size">-</td><td class="date">-</td></tr>"#);
     }
 
@@ -317,7 +814,7 @@ tr.dir:hover {{ background: #f0f7ff; }}
       <tbody>{rows}</tbody>
     </table>
   </div>
-  <div class="footer">{total} 个项目 · <a href="https://github.com/chenqimiao/quarkdrive-webdav" target="_blank">GitHub</a></div>
+  <div class="footer">{total} 个项目 · <a href="{qr_href}">扫码更新 Cookie</a> · <a href="https://github.com/chenqimiao/quarkdrive-webdav" target="_blank">GitHub</a></div>
 </div>
 </body>
 </html>"#,
@@ -325,6 +822,7 @@ tr.dir:hover {{ background: #f0f7ff; }}
         breadcrumbs = breadcrumbs,
         rows = rows,
         total = total,
+        qr_href = html_escape(&format!("{}/_qr", base_prefix)),
     )
 }
 
@@ -605,6 +1103,22 @@ mod tests {
         assert!(pos_a < pos_b);
     }
 
+    #[test]
+    fn test_render_directory_html_with_strip_prefix() {
+        let files = vec![];
+        let root_html =
+            render_directory_html_with_prefix("/dav-secret/", Some("/dav-secret"), &files);
+        assert!(root_html.contains(r#"<a href="/dav-secret/">根目录</a>"#));
+        assert!(!root_html.contains(r#"href="../""#));
+
+        let sub_html =
+            render_directory_html_with_prefix("/dav-secret/movies/4k", Some("/dav-secret"), &files);
+        assert!(sub_html.contains(r#"<a href="/dav-secret/">根目录</a>"#));
+        assert!(sub_html.contains(r#"<a href="/dav-secret/movies/">movies</a>"#));
+        assert!(sub_html.contains(r#"<span class="current">4k</span>"#));
+        assert!(sub_html.contains(r#"href="../""#));
+    }
+
     // --- compute_fs_path tests ---
 
     fn create_test_webdav(root: &str, strip_prefix: Option<&str>) -> QuarkDriveWebDav {
@@ -628,6 +1142,7 @@ mod tests {
             handler,
             fs,
             strip_prefix: strip_prefix.map(|s| s.to_string()),
+            qr_sessions: Arc::new(DashMap::new()),
         }
     }
 
@@ -786,6 +1301,43 @@ mod tests {
         assert!(!should_add_digest(&Some("sha-256".to_string())));
         assert!(!should_add_digest(&Some("sha-512".to_string())));
     }
+
+    #[test]
+    fn test_matches_strip_prefix() {
+        assert!(matches_strip_prefix("/", None));
+        assert!(matches_strip_prefix("/movies", Some("/")));
+        assert!(matches_strip_prefix("/dav-secret", Some("/dav-secret")));
+        assert!(matches_strip_prefix("/dav-secret/", Some("/dav-secret")));
+        assert!(matches_strip_prefix("/dav-secret/movies", Some("/dav-secret")));
+        assert!(!matches_strip_prefix("/", Some("/dav-secret")));
+        assert!(!matches_strip_prefix("/dav-secret2", Some("/dav-secret")));
+    }
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secres"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+    }
+
+    #[test]
+    fn test_qr_subpath_respects_strip_prefix() {
+        assert_eq!(qr_subpath("/_qr", None), Some(""));
+        assert_eq!(qr_subpath("/_qr/", None), Some(""));
+        assert_eq!(qr_subpath("/_qr/status", None), Some("status"));
+        assert_eq!(qr_subpath("/_qr/generate", None), Some("generate"));
+        assert_eq!(qr_subpath("/_qr/poll", None), Some("poll"));
+        assert_eq!(qr_subpath("/_qr/other", None), None);
+
+        // With strip_prefix enabled, root /_qr must NOT bypass the prefix
+        assert_eq!(qr_subpath("/_qr", Some("/dav-secret")), None);
+        assert_eq!(qr_subpath("/dav-secret/_qr", Some("/dav-secret")), Some(""));
+        assert_eq!(
+            qr_subpath("/dav-secret/_qr/poll", Some("/dav-secret")),
+            Some("poll")
+        );
+    }
 }
 
 impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
@@ -794,7 +1346,6 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, req: Request<hyper::body::Incoming>) -> Self::Future {
-        let should_auth = self.auth_user.is_some() && self.auth_password.is_some();
         let dav_server = self.handler.clone();
         let auth_user = self.auth_user.clone();
         let auth_pwd = self.auth_password.clone();
@@ -808,40 +1359,50 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
         let browser_handler = self.clone();
 
         Box::pin(async move {
-            let mut resp = if should_auth {
-                let auth_user_val = auth_user.clone().unwrap();
-                let auth_pwd_val = auth_pwd.clone().unwrap();
-
-                let user = match req.headers().typed_get::<Authorization<Basic>>() {
+            // 全局 Basic Auth：覆盖 WebDAV、浏览器目录页以及 /_qr 全部扫码接口
+            let principal = if let (Some(auth_user_val), Some(auth_pwd_val)) = (auth_user, auth_pwd) {
+                match req.headers().typed_get::<Authorization<Basic>>() {
                     Some(Authorization(basic))
-                    if basic.username() == auth_user_val && basic.password() == auth_pwd_val =>
-                        {
-                            basic.username().to_string()
-                        }
+                        if constant_time_eq(basic.username().as_bytes(), auth_user_val.as_bytes())
+                            && constant_time_eq(
+                                basic.password().as_bytes(),
+                                auth_pwd_val.as_bytes(),
+                            ) =>
+                    {
+                        Some(basic.username().to_string())
+                    }
                     _ => {
                         return Ok(Response::builder()
                             .status(401)
-                            .header("WWW-Authenticate", "Basic realm=\"quarkdrive-webdav\"")
+                            .header(
+                                "WWW-Authenticate",
+                                "Basic realm=\"quarkdrive-webdav\", charset=\"UTF-8\"",
+                            )
+                            .header("Cache-Control", "no-store")
                             .body(Body::from("Authentication required"))
                             .unwrap());
                     }
-                };
-
-                if is_browser {
-                    if let Some(resp) = browser_handler.handle_browser_request(&req_path).await {
-                        return Ok(resp);
-                    }
                 }
+            } else {
+                None
+            };
 
+            if let Some(subpath) = qr_subpath(&req_path, browser_handler.strip_prefix.as_deref()) {
+                return Ok(browser_handler
+                    .handle_qr_request(&req_method, subpath, req.into_body())
+                    .await);
+            }
+
+            if is_browser
+                && let Some(resp) = browser_handler.handle_browser_request(&req_path).await
+            {
+                return Ok(resp);
+            }
+
+            let mut resp = if let Some(user) = principal {
                 let config = DavConfig::new().principal(user);
                 dav_server.handle_with(config, req).await
             } else {
-                if is_browser {
-                    if let Some(resp) = browser_handler.handle_browser_request(&req_path).await {
-                        return Ok(resp);
-                    }
-                }
-
                 dav_server.handle(req).await
             };
 
@@ -885,6 +1446,7 @@ pub struct MakeSvc {
     pub handler: DavHandler,
     pub fs: QuarkDriveFileSystem,
     pub strip_prefix: Option<String>,
+    pub qr_sessions: Arc<DashMap<String, String>>,
 }
 
 impl Service<()> for MakeSvc {
@@ -898,6 +1460,7 @@ impl Service<()> for MakeSvc {
         let handler = self.handler.clone();
         let fs = self.fs.clone();
         let strip_prefix = self.strip_prefix.clone();
+        let qr_sessions = self.qr_sessions.clone();
 
         Box::pin(async move {
             Ok(QuarkDriveWebDav {
@@ -906,6 +1469,7 @@ impl Service<()> for MakeSvc {
                 handler,
                 fs,
                 strip_prefix,
+                qr_sessions,
             })
         })
     }
