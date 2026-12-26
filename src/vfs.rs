@@ -115,6 +115,7 @@ pub struct QuarkDriveFileSystem {
     skip_upload_same_size: bool,
     prefer_http_download: bool,
     upload_wait_timeout: u64,
+    prefetch_ahead: usize,
 }
 
 impl QuarkDriveFileSystem {
@@ -140,7 +141,13 @@ impl QuarkDriveFileSystem {
             skip_upload_same_size: false,
             prefer_http_download: false,
             upload_wait_timeout: 280,
+            prefetch_ahead: crate::prefetch::AHEAD,
         })
+    }
+
+    pub fn set_prefetch_ahead(&mut self, prefetch_ahead: usize) -> &mut Self {
+        self.prefetch_ahead = prefetch_ahead;
+        self
     }
 
     pub async fn wait_active_uploads(&self, timeout: Duration) {
@@ -1458,6 +1465,18 @@ impl DavFile for QuarkDavFile {
             let size = self.file.size;
             let pos = self.current_pos;
 
+            if self.fs.prefetch_ahead == 0 {
+                let clamped_count = std::cmp::min(count as u64, size - pos) as usize;
+                let content = self
+                    .fs
+                    .drive
+                    .download(url, Some((pos, clamped_count)))
+                    .await
+                    .map_err(|_| FsError::NotFound)?;
+                self.current_pos += content.len() as u64;
+                return Ok(content);
+            }
+
             let usable = self
                 .prefetch
                 .as_ref()
@@ -1474,6 +1493,7 @@ impl DavFile for QuarkDavFile {
                     self.fs.chunk_cache.clone(),
                     size,
                     pos,
+                    self.fs.prefetch_ahead,
                 ));
             }
 

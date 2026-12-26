@@ -19,6 +19,17 @@ use tracing::{debug, error, info};
 
 use crate::vfs::QuarkDriveFileSystem;
 
+pub type QrSessionStore = Arc<DashMap<String, (String, std::time::Instant)>>;
+
+const QR_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn prune_expired_qr_sessions(
+    sessions: &DashMap<String, (String, std::time::Instant)>,
+    ttl: std::time::Duration,
+) {
+    sessions.retain(|_, (_, created_at)| created_at.elapsed() < ttl);
+}
+
 pub struct WebDavServer {
     pub host: String,
     pub port: u16,
@@ -27,7 +38,7 @@ pub struct WebDavServer {
     pub handler: DavHandler,
     pub fs: QuarkDriveFileSystem,
     pub strip_prefix: Option<String>,
-    pub qr_sessions: Arc<DashMap<String, String>>,
+    pub qr_sessions: QrSessionStore,
 }
 
 fn is_benign_connection_error(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -144,7 +155,7 @@ pub struct QuarkDriveWebDav {
     handler: DavHandler,
     fs: QuarkDriveFileSystem,
     strip_prefix: Option<String>,
-    qr_sessions: Arc<DashMap<String, String>>,
+    qr_sessions: QrSessionStore,
 }
 
 fn normalized_strip_prefix(strip_prefix: Option<&str>) -> &str {
@@ -407,12 +418,24 @@ impl QuarkDriveWebDav {
     async fn handle_browser_request(
         &self,
         req_path: &str,
+        force_refresh: bool,
     ) -> Option<Response<Body>> {
         if !matches_strip_prefix(req_path, self.strip_prefix.as_deref()) {
             return None;
         }
         let fs_path = self.compute_fs_path(req_path);
         let cache_key = crate::cache::normalize_cache_key(&fs_path.to_string_lossy());
+        if force_refresh {
+            self.fs.dir_cache.invalidate(Path::new(&cache_key)).await;
+            return Some(
+                Response::builder()
+                    .status(hyper::StatusCode::FOUND)
+                    .header("Location", req_path)
+                    .header("Cache-Control", "no-store")
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+        }
         if cache_key != "/"
             && let Ok(Some(entry)) = self.fs.get_file(fs_path.clone()).await
             && !entry.dir
@@ -501,11 +524,20 @@ impl QuarkDriveWebDav {
                         );
                     }
                 };
-                if self.qr_sessions.len() >= 32 {
-                    self.qr_sessions.clear();
+                prune_expired_qr_sessions(&self.qr_sessions, QR_SESSION_TTL);
+                if self.qr_sessions.len() >= 64
+                    && let Some(oldest_key) = self
+                        .qr_sessions
+                        .iter()
+                        .min_by_key(|entry| entry.value().1)
+                        .map(|entry| entry.key().clone())
+                {
+                    self.qr_sessions.remove(&oldest_key);
                 }
-                self.qr_sessions
-                    .insert(session.token.clone(), session.request_id);
+                self.qr_sessions.insert(
+                    session.token.clone(),
+                    (session.request_id, std::time::Instant::now()),
+                );
                 json_response(
                     hyper::StatusCode::OK,
                     serde_json::json!({
@@ -535,7 +567,8 @@ impl QuarkDriveWebDav {
                         serde_json::json!({ "status": "failed", "message": "missing token" }),
                     );
                 };
-                let Some(request_id) = self.qr_sessions.get(&req.token).map(|v| v.clone()) else {
+                prune_expired_qr_sessions(&self.qr_sessions, QR_SESSION_TTL);
+                let Some(request_id) = self.qr_sessions.get(&req.token).map(|v| v.0.clone()) else {
                     return json_response(
                         hyper::StatusCode::BAD_REQUEST,
                         serde_json::json!({ "status": "expired", "message": "unknown or expired token" }),
@@ -804,6 +837,11 @@ body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hel
 .breadcrumb a {{ color: #2563eb; text-decoration: none; }}
 .breadcrumb a:hover {{ text-decoration: underline; }}
 .breadcrumb .current {{ color: #333; font-weight: 500; }}
+.toolbar {{ display: flex; gap: 10px; margin-top: 12px; align-items: center; }}
+#filter {{ flex: 1; min-width: 0; padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; outline: none; }}
+#filter:focus {{ border-color: #2563eb; }}
+.btn-refresh {{ padding: 6px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; color: #374151; text-decoration: none; white-space: nowrap; background: #fff; }}
+.btn-refresh:hover {{ background: #f3f4f6; border-color: #9ca3af; }}
 .content {{ background: #fff; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); overflow: hidden; }}
 table {{ width: 100%; border-collapse: collapse; }}
 thead {{ background: #fafafa; }}
@@ -835,6 +873,10 @@ tr.dir:hover {{ background: #f0f7ff; }}
   <div class="header">
     <h1><a href="https://github.com/chenqimiao/quarkdrive-webdav" target="_blank" style="color:inherit;text-decoration:none;">QuarkDrive WebDAV</a></h1>
     <div class="breadcrumb">{breadcrumbs}</div>
+    <div class="toolbar">
+      <input id="filter" type="search" placeholder="筛选当前目录..." autocomplete="off">
+      <a class="btn-refresh" href="{refresh_href}">🔄 刷新目录</a>
+    </div>
   </div>
   <div class="content">
     <table>
@@ -842,12 +884,32 @@ tr.dir:hover {{ background: #f0f7ff; }}
       <tbody>{rows}</tbody>
     </table>
   </div>
-  <div class="footer">{total} 个项目 · <a href="{qr_href}">扫码更新 Cookie</a> · <a href="https://github.com/chenqimiao/quarkdrive-webdav" target="_blank">GitHub</a></div>
+  <div class="footer"><span id="item-count">{total} 个项目</span> · <a href="{qr_href}">扫码更新 Cookie</a> · <a href="https://github.com/chenqimiao/quarkdrive-webdav" target="_blank">GitHub</a></div>
 </div>
+<script>
+(() => {{
+  const input = document.getElementById('filter');
+  const countEl = document.getElementById('item-count');
+  const rows = Array.from(document.querySelectorAll('tbody tr.dir, tbody tr.file'));
+  if (!input || !countEl) return;
+  input.addEventListener('input', () => {{
+    const q = input.value.trim().toLowerCase();
+    let shown = 0;
+    for (const tr of rows) {{
+      const name = tr.querySelector('.name')?.textContent?.toLowerCase() || '';
+      const match = !q || name.includes(q);
+      tr.style.display = match ? '' : 'none';
+      if (match) shown++;
+    }}
+    countEl.textContent = shown + ' 个项目';
+  }});
+}})();
+</script>
 </body>
 </html>"#,
         title = html_escape(&display_path),
         breadcrumbs = breadcrumbs,
+        refresh_href = html_escape(&format!("{}?refresh=1", req_path_normalized)),
         rows = rows,
         total = total,
         qr_href = html_escape(&format!("{}/_qr", base_prefix)),
@@ -1145,6 +1207,8 @@ mod tests {
         assert!(sub_html.contains(r#"<a href="/dav-secret/movies/">movies</a>"#));
         assert!(sub_html.contains(r#"<span class="current">4k</span>"#));
         assert!(sub_html.contains(r#"href="../""#));
+        assert!(sub_html.contains(r#"id="filter""#));
+        assert!(sub_html.contains(r#"?refresh=1"#));
     }
 
     // --- compute_fs_path tests ---
@@ -1386,6 +1450,22 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_prune_expired_qr_sessions() {
+        let sessions = DashMap::new();
+        let fresh_ts = std::time::Instant::now();
+        let expired_ts = fresh_ts
+            .checked_sub(std::time::Duration::from_secs(600))
+            .unwrap();
+        sessions.insert("fresh".to_string(), ("req1".to_string(), fresh_ts));
+        sessions.insert("expired".to_string(), ("req2".to_string(), expired_ts));
+
+        prune_expired_qr_sessions(&sessions, QR_SESSION_TTL);
+
+        assert!(sessions.contains_key("fresh"));
+        assert!(!sessions.contains_key("expired"));
+    }
 }
 
 impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
@@ -1399,6 +1479,10 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
         let auth_pwd = self.auth_password.clone();
         let is_browser = Self::is_browser_request(&req);
         let req_path = req.uri().path().to_string();
+        let force_refresh = req
+            .uri()
+            .query()
+            .is_some_and(|q| q.split('&').any(|kv| kv == "refresh=1" || kv == "refresh=true"));
         let req_method = req.method().clone();
         let want_digest = req
             .headers()
@@ -1442,7 +1526,9 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
             }
 
             if is_browser
-                && let Some(resp) = browser_handler.handle_browser_request(&req_path).await
+                && let Some(resp) = browser_handler
+                    .handle_browser_request(&req_path, force_refresh)
+                    .await
             {
                 return Ok(resp);
             }
@@ -1494,7 +1580,7 @@ pub struct MakeSvc {
     pub handler: DavHandler,
     pub fs: QuarkDriveFileSystem,
     pub strip_prefix: Option<String>,
-    pub qr_sessions: Arc<DashMap<String, String>>,
+    pub qr_sessions: QrSessionStore,
 }
 
 impl Service<()> for MakeSvc {

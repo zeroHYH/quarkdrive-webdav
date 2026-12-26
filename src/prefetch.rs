@@ -99,6 +99,8 @@ pub struct Prefetcher {
     cache: ChunkCache,
     /// 文件总长。最后一块要按它截断，否则会向上游要超出文件末尾的 range。
     size: u64,
+    /// 目标预取窗口并发数（1..=8）。
+    ahead: usize,
     /// 在途的块，按块号升序。
     inflight: VecDeque<Pending>,
     /// 下一个要排进窗口的块号。
@@ -115,6 +117,7 @@ impl Prefetcher {
         cache: ChunkCache,
         size: u64,
         pos: u64,
+        ahead: usize,
     ) -> Self {
         let mut p = Self {
             drive,
@@ -122,6 +125,7 @@ impl Prefetcher {
             fid,
             cache,
             size,
+            ahead: ahead.clamp(1, 8),
             inflight: VecDeque::new(),
             next_index: pos / CHUNK,
             ready: None,
@@ -152,9 +156,9 @@ impl Prefetcher {
         }
     }
 
-    /// 把窗口补满到 `AHEAD` 块。
+    /// 把窗口补满到 `self.ahead` 块。
     fn fill(&mut self) {
-        while self.inflight.len() < AHEAD {
+        while self.inflight.len() < self.ahead {
             let index = self.next_index;
             let start = index * CHUNK;
             if start >= self.size {

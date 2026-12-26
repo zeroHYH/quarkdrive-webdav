@@ -75,6 +75,9 @@ struct Opt {
     /// 内存换带宽——远程播放（受家宽上行限制）时这笔买卖尤其划算。
     #[arg(long, env = "CHUNK_CACHE_MB", default_value = "128")]
     chunk_cache_mb: u64,
+    /// Number of concurrent 16MB prefetch chunks (0 to disable prefetch for low-memory devices)
+    #[arg(long, env = "PREFETCH_AHEAD", default_value = "4")]
+    prefetch_ahead: usize,
     /// Root directory path
     #[arg(long, env = "WEBDAV_ROOT", default_value = "/")]
     root: String,
@@ -319,7 +322,8 @@ async fn main() -> anyhow::Result<()> {
         .set_skip_upload_same_size(opt.skip_upload_same_size)
         .set_prefer_http_download(opt.prefer_http_download)
         .set_upload_wait_timeout(opt.upload_wait_timeout)
-        .set_chunk_cache_bytes(opt.chunk_cache_mb * 1024 * 1024);
+        .set_chunk_cache_bytes(opt.chunk_cache_mb * 1024 * 1024)
+        .set_prefetch_ahead(opt.prefetch_ahead);
     let cache = Arc::new(fs.dir_cache.clone());
     start_periodic_invalidate(cache.clone(), opt.refresh_cache_secs_interval);
     start_periodic_cookie_refresh(fs.drive.clone(), opt.cookie_refresh_interval);

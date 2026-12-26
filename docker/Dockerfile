@@ -4,16 +4,21 @@ FROM alpine:3.19
 
 ARG TARGETARCH
 
-RUN apk add --no-cache cronie findutils && rm -rf /var/cache/apk/*
-RUN addgroup -S app && adduser -S app -G app -s /bin/sh
+RUN addgroup -S app && adduser -S app -G app -s /bin/sh \
+    && mkdir -p /app /data \
+    && chown -R app:app /app /data
+
 WORKDIR /app
 
 COPY bin/${TARGETARCH}/quarkdrive-webdav /usr/local/bin/quarkdrive-webdav
 RUN chmod +x /usr/local/bin/quarkdrive-webdav
 
-# 添加定时清理任务
-RUN echo "0 3 * * * find /tmp -type f -amin +15 -mmin +15 -cmin +15 -delete" > /etc/crontabs/root
+VOLUME ["/data"]
+EXPOSE 8080
 
-# 用 root 用户启动 cron 和主程序
-USER root
-CMD crond && su -s /bin/sh app -c "/usr/local/bin/quarkdrive-webdav"
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD sh -c 'nc -z 127.0.0.1 "${PORT:-8080}"'
+
+# 以非 root 用户直接作为 PID 1 启动，确保 docker stop 的 SIGTERM 能触发优雅停机
+USER app
+ENTRYPOINT ["/usr/local/bin/quarkdrive-webdav"]

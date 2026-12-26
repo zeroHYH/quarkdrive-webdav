@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use dashmap::DashMap;
 use moka::future::Cache as MokaCache;
-use tracing::debug;
-use crate::drive::{QuarkDrive};
+use tracing::{debug, warn};
+use crate::drive::QuarkDrive;
 use crate::drive::model::QuarkFile;
 
 #[derive(Clone)]
@@ -14,6 +14,7 @@ pub struct Cache {
     inflight: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 const ONE_PAGE: u32 = 500;
+const MAX_PAGES: u32 = 100;
 
 /// 规范化目录缓存键：统一使用 `/` 分隔符、单个前导 `/`、去掉尾部 `/`（根目录为 `"/"`）。
 pub fn normalize_cache_key(path: &str) -> String {
@@ -148,7 +149,8 @@ impl Cache {
     async fn dfs(&self, file: QuarkFile, target_path: &str, dfs_path: &str) {
         if file.dir {
             let mut current_files = Vec::<QuarkFile>::new();
-            for page_no in 1..=20 {
+            let mut total_items = 0u32;
+            for page_no in 1..=MAX_PAGES {
                 let (files, total) =
                     match self.drive.get_files_by_pdir_fid(&file.fid, page_no, ONE_PAGE).await {
                         Ok((k, v)) => (k, v),
@@ -166,16 +168,24 @@ impl Cache {
                 let Some(mut files) = files else {
                     return;
                 };
+                total_items = total;
                 // add dfs_path to each file
                 for f in files.list.iter_mut() {
                     f.parent_path = Some(dfs_path.to_string());
                 }
                 let size = files.list.len();
                 current_files.extend(files.list);
-                // guess: es limit is 10000
                 if size < ONE_PAGE as usize || page_no > total / ONE_PAGE {
                     break;
                 }
+            }
+            if total_items > MAX_PAGES * ONE_PAGE {
+                warn!(
+                    path = %dfs_path,
+                    total = total_items,
+                    loaded = current_files.len(),
+                    "directory exceeds pagination limit and was truncated"
+                );
             }
 
             self.insert(dfs_path.to_string(), current_files.clone()).await;
