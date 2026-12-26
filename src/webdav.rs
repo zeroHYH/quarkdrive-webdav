@@ -30,6 +30,30 @@ pub struct WebDavServer {
     pub qr_sessions: Arc<DashMap<String, String>>,
 }
 
+fn is_benign_connection_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(he) = e.downcast_ref::<hyper::Error>()
+            && (he.is_incomplete_message() || he.is_canceled() || he.is_closed())
+        {
+            return true;
+        }
+        if let Some(ioe) = e.downcast_ref::<io::Error>()
+            && matches!(
+                ioe.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -98,7 +122,11 @@ impl WebDavServer {
                             .serve_connection(io, service)
                             .await
                         {
-                            error!("HTTP serve error: {}", e);
+                            if is_benign_connection_error(e.as_ref()) {
+                                debug!("HTTP client disconnected: {}", e);
+                            } else {
+                                error!("HTTP serve error: {}", e);
+                            }
                         }
                     });
                 }
@@ -1337,6 +1365,26 @@ mod tests {
             qr_subpath("/dav-secret/_qr/poll", Some("/dav-secret")),
             Some("poll")
         );
+    }
+
+    #[test]
+    fn test_is_benign_connection_error() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let err = io::Error::from(kind);
+            assert!(is_benign_connection_error(&err), "expected benign: {kind:?}");
+        }
+        for kind in [io::ErrorKind::InvalidData, io::ErrorKind::PermissionDenied] {
+            let err = io::Error::from(kind);
+            assert!(
+                !is_benign_connection_error(&err),
+                "expected non-benign: {kind:?}"
+            );
+        }
     }
 }
 
