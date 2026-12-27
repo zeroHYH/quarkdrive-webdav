@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use hyper_util::{
     server::conn::auto,
 };
 use tokio::net::TcpListener;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::vfs::QuarkDriveFileSystem;
 
@@ -119,12 +119,12 @@ impl WebDavServer {
                     break;
                 }
                 accept_res = listener.accept() => {
-                    let (tcp, _) = accept_res?;
+                    let (tcp, remote_addr) = accept_res?;
                     let io = TokioIo::new(tcp);
                     let make_svc = make_svc.clone();
 
                     tokio::spawn(async move {
-                        let service = match make_svc.call(()).await {
+                        let service = match make_svc.call(Some(remote_addr)).await {
                             Ok(service) => service,
                             Err(_) => return,
                         };
@@ -156,6 +156,70 @@ pub struct QuarkDriveWebDav {
     fs: QuarkDriveFileSystem,
     strip_prefix: Option<String>,
     qr_sessions: QrSessionStore,
+    remote_addr: Option<SocketAddr>,
+}
+
+fn resolve_client_ip(remote_addr: Option<SocketAddr>, headers: &hyper::HeaderMap) -> String {
+    let Some(addr) = remote_addr else {
+        return "-".to_string();
+    };
+    if addr.ip().is_loopback() {
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').map(str::trim).find(|s| !s.is_empty()))
+        {
+            return xff.to_string();
+        }
+        if let Some(xri) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return xri.to_string();
+        }
+    }
+    addr.ip().to_string()
+}
+
+fn log_access(
+    ip: &str,
+    user: Option<&str>,
+    method: &Method,
+    decoded_path: &str,
+    range: Option<&str>,
+    status: hyper::StatusCode,
+    elapsed_ms: u128,
+) {
+    let code = status.as_u16();
+    let user = user.unwrap_or("-");
+    let range = range.unwrap_or("-");
+    if code == 401 || code == 403 || status.is_server_error() {
+        warn!(
+            target: "quarkdrive_webdav::access",
+            ip,
+            user,
+            method = %method,
+            path = decoded_path,
+            range,
+            status = code,
+            elapsed_ms,
+            "http access"
+        );
+    } else {
+        info!(
+            target: "quarkdrive_webdav::access",
+            ip,
+            user,
+            method = %method,
+            path = decoded_path,
+            range,
+            status = code,
+            elapsed_ms,
+            "http access"
+        );
+    }
 }
 
 fn normalized_strip_prefix(strip_prefix: Option<&str>) -> &str {
@@ -1235,6 +1299,7 @@ mod tests {
             fs,
             strip_prefix: strip_prefix.map(|s| s.to_string()),
             qr_sessions: Arc::new(DashMap::new()),
+            remote_addr: None,
         }
     }
 
@@ -1466,6 +1531,47 @@ mod tests {
         assert!(sessions.contains_key("fresh"));
         assert!(!sessions.contains_key("expired"));
     }
+
+    #[test]
+    fn test_resolve_client_ip() {
+        let loopback: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let public: SocketAddr = "203.0.113.8:54321".parse().unwrap();
+
+        let mut xff_headers = hyper::HeaderMap::new();
+        xff_headers.insert(
+            "x-forwarded-for",
+            hyper::header::HeaderValue::from_static("203.0.113.5, 10.0.0.1"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(loopback), &xff_headers),
+            "203.0.113.5"
+        );
+
+        let mut xri_headers = hyper::HeaderMap::new();
+        xri_headers.insert(
+            "x-real-ip",
+            hyper::header::HeaderValue::from_static("198.51.100.9"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(loopback), &xri_headers),
+            "198.51.100.9"
+        );
+
+        let empty_headers = hyper::HeaderMap::new();
+        assert_eq!(resolve_client_ip(Some(loopback), &empty_headers), "127.0.0.1");
+
+        let mut spoof_headers = hyper::HeaderMap::new();
+        spoof_headers.insert(
+            "x-forwarded-for",
+            hyper::header::HeaderValue::from_static("1.2.3.4"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(public), &spoof_headers),
+            "203.0.113.8"
+        );
+
+        assert_eq!(resolve_client_ip(None, &empty_headers), "-");
+    }
 }
 
 impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
@@ -1474,16 +1580,24 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, req: Request<hyper::body::Incoming>) -> Self::Future {
+        let started = std::time::Instant::now();
         let dav_server = self.handler.clone();
         let auth_user = self.auth_user.clone();
         let auth_pwd = self.auth_password.clone();
         let is_browser = Self::is_browser_request(&req);
         let req_path = req.uri().path().to_string();
+        let decoded_path = percent_decode(&req_path);
         let force_refresh = req
             .uri()
             .query()
             .is_some_and(|q| q.split('&').any(|kv| kv == "refresh=1" || kv == "refresh=true"));
         let req_method = req.method().clone();
+        let client_ip = resolve_client_ip(self.remote_addr, req.headers());
+        let req_range = req
+            .headers()
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         let want_digest = req
             .headers()
             .get("want-digest")
@@ -1491,82 +1605,106 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
         let browser_handler = self.clone();
 
         Box::pin(async move {
-            // 全局 Basic Auth：覆盖 WebDAV、浏览器目录页以及 /_qr 全部扫码接口
-            let principal = if let (Some(auth_user_val), Some(auth_pwd_val)) = (auth_user, auth_pwd) {
-                match req.headers().typed_get::<Authorization<Basic>>() {
-                    Some(Authorization(basic))
-                        if constant_time_eq(basic.username().as_bytes(), auth_user_val.as_bytes())
-                            && constant_time_eq(
+            let (resp, logged_user): (Response<Body>, Option<String>) = async {
+                // 全局 Basic Auth：覆盖 WebDAV、浏览器目录页以及 /_qr 全部扫码接口
+                let principal = if let (Some(auth_user_val), Some(auth_pwd_val)) =
+                    (auth_user, auth_pwd)
+                {
+                    match req.headers().typed_get::<Authorization<Basic>>() {
+                        Some(Authorization(basic))
+                            if constant_time_eq(
+                                basic.username().as_bytes(),
+                                auth_user_val.as_bytes(),
+                            ) && constant_time_eq(
                                 basic.password().as_bytes(),
                                 auth_pwd_val.as_bytes(),
                             ) =>
-                    {
-                        Some(basic.username().to_string())
-                    }
-                    _ => {
-                        return Ok(Response::builder()
-                            .status(401)
-                            .header(
-                                "WWW-Authenticate",
-                                "Basic realm=\"quarkdrive-webdav\", charset=\"UTF-8\"",
-                            )
-                            .header("Cache-Control", "no-store")
-                            .body(Body::from("Authentication required"))
-                            .unwrap());
-                    }
-                }
-            } else {
-                None
-            };
-
-            if let Some(subpath) = qr_subpath(&req_path, browser_handler.strip_prefix.as_deref()) {
-                return Ok(browser_handler
-                    .handle_qr_request(&req_method, subpath, req.into_body())
-                    .await);
-            }
-
-            if is_browser
-                && let Some(resp) = browser_handler
-                    .handle_browser_request(&req_path, force_refresh)
-                    .await
-            {
-                return Ok(resp);
-            }
-
-            let mut resp = if let Some(user) = principal {
-                let config = DavConfig::new().principal(user);
-                dav_server.handle_with(config, req).await
-            } else {
-                dav_server.handle(req).await
-            };
-
-            // RFC 3230: Add Digest header for GET 200 responses
-            if req_method == Method::GET && resp.status() == hyper::StatusCode::OK {
-                let should_add = match &want_digest {
-                    Some(val) => val.to_lowercase().contains("md5"),
-                    None => true,
-                };
-                if should_add {
-                    let fs_path = browser_handler.compute_fs_path(&req_path);
-                    if let Some(md5_val) =
-                        browser_handler.fs.get_file_md5_for_path(&fs_path).await
-                    {
-                        // API normally returns hex MD5; convert to base64 per RFC 3230
-                        let b64 = if let Ok(md5_bytes) = hex::decode(&md5_val) {
-                            use base64::Engine;
-                            base64::engine::general_purpose::STANDARD.encode(&md5_bytes)
-                        } else {
-                            // Already base64 or other format, use as-is
-                            md5_val
-                        };
-                        if let Ok(val) =
-                            hyper::header::HeaderValue::from_str(&format!("md5={}", b64))
                         {
-                            resp.headers_mut().insert("digest", val);
+                            Some(basic.username().to_string())
+                        }
+                        _ => {
+                            let resp = Response::builder()
+                                .status(401)
+                                .header(
+                                    "WWW-Authenticate",
+                                    "Basic realm=\"quarkdrive-webdav\", charset=\"UTF-8\"",
+                                )
+                                .header("Cache-Control", "no-store")
+                                .body(Body::from("Authentication required"))
+                                .unwrap();
+                            return (resp, None);
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(subpath) =
+                    qr_subpath(&req_path, browser_handler.strip_prefix.as_deref())
+                {
+                    let resp = browser_handler
+                        .handle_qr_request(&req_method, subpath, req.into_body())
+                        .await;
+                    return (resp, principal);
+                }
+
+                if is_browser
+                    && let Some(resp) = browser_handler
+                        .handle_browser_request(&req_path, force_refresh)
+                        .await
+                {
+                    return (resp, principal);
+                }
+
+                let logged_user = principal.clone();
+                let mut resp = if let Some(user) = principal {
+                    let config = DavConfig::new().principal(user);
+                    dav_server.handle_with(config, req).await
+                } else {
+                    dav_server.handle(req).await
+                };
+
+                // RFC 3230: Add Digest header for GET 200 responses
+                if req_method == Method::GET && resp.status() == hyper::StatusCode::OK {
+                    let should_add = match &want_digest {
+                        Some(val) => val.to_lowercase().contains("md5"),
+                        None => true,
+                    };
+                    if should_add {
+                        let fs_path = browser_handler.compute_fs_path(&req_path);
+                        if let Some(md5_val) =
+                            browser_handler.fs.get_file_md5_for_path(&fs_path).await
+                        {
+                            // API normally returns hex MD5; convert to base64 per RFC 3230
+                            let b64 = if let Ok(md5_bytes) = hex::decode(&md5_val) {
+                                use base64::Engine;
+                                base64::engine::general_purpose::STANDARD.encode(&md5_bytes)
+                            } else {
+                                // Already base64 or other format, use as-is
+                                md5_val
+                            };
+                            if let Ok(val) =
+                                hyper::header::HeaderValue::from_str(&format!("md5={}", b64))
+                            {
+                                resp.headers_mut().insert("digest", val);
+                            }
                         }
                     }
                 }
+
+                (resp, logged_user)
             }
+            .await;
+
+            log_access(
+                &client_ip,
+                logged_user.as_deref(),
+                &req_method,
+                &decoded_path,
+                req_range.as_deref(),
+                resp.status(),
+                started.elapsed().as_millis(),
+            );
 
             Ok(resp)
         })
@@ -1583,12 +1721,12 @@ pub struct MakeSvc {
     pub qr_sessions: QrSessionStore,
 }
 
-impl Service<()> for MakeSvc {
+impl Service<Option<SocketAddr>> for MakeSvc {
     type Response = QuarkDriveWebDav;
     type Error = hyper::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
-    fn call(&self, _: ()) -> Self::Future {
+    fn call(&self, remote_addr: Option<SocketAddr>) -> Self::Future {
         let auth_user = self.auth_user.clone();
         let auth_password = self.auth_password.clone();
         let handler = self.handler.clone();
@@ -1604,6 +1742,7 @@ impl Service<()> for MakeSvc {
                 fs,
                 strip_prefix,
                 qr_sessions,
+                remote_addr,
             })
         })
     }
