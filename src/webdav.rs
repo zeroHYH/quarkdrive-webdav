@@ -39,6 +39,7 @@ pub struct WebDavServer {
     pub fs: QuarkDriveFileSystem,
     pub strip_prefix: Option<String>,
     pub qr_sessions: QrSessionStore,
+    pub access_log_deduper: RangeLogDeduper,
 }
 
 fn is_benign_connection_error(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -104,6 +105,7 @@ impl WebDavServer {
             fs: self.fs.clone(),
             strip_prefix: self.strip_prefix.clone(),
             qr_sessions: self.qr_sessions.clone(),
+            access_log_deduper: self.access_log_deduper.clone(),
         };
 
         let listener = TcpListener::bind(&addr).await?;
@@ -156,7 +158,107 @@ pub struct QuarkDriveWebDav {
     fs: QuarkDriveFileSystem,
     strip_prefix: Option<String>,
     qr_sessions: QrSessionStore,
+    access_log_deduper: RangeLogDeduper,
     remote_addr: Option<SocketAddr>,
+}
+
+const RANGE_LOG_DEDUP_MAX_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone, Copy)]
+struct RangeLogEntry {
+    last_logged_at: std::time::Instant,
+    suppressed: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeLogDecision {
+    Emit { suppressed: u64 },
+    Suppress,
+}
+
+#[derive(Clone)]
+pub struct RangeLogDeduper {
+    window: std::time::Duration,
+    entries: Arc<DashMap<(String, String, String), RangeLogEntry>>,
+}
+
+impl RangeLogDeduper {
+    pub fn new(window: std::time::Duration) -> Self {
+        Self {
+            window,
+            entries: Arc::new(DashMap::new()),
+        }
+    }
+
+    fn check(&self, ip: &str, user: &str, path: &str) -> RangeLogDecision {
+        self.check_at(ip, user, path, std::time::Instant::now())
+    }
+
+    fn check_at(
+        &self,
+        ip: &str,
+        user: &str,
+        path: &str,
+        now: std::time::Instant,
+    ) -> RangeLogDecision {
+        if self.window.is_zero() {
+            return RangeLogDecision::Emit { suppressed: 0 };
+        }
+        // Prune before acquiring any entry guard so `retain` cannot deadlock.
+        if self.entries.len() >= RANGE_LOG_DEDUP_MAX_ENTRIES {
+            self.prune_at(now);
+        }
+        let key = (ip.to_string(), user.to_string(), path.to_string());
+        match self.entries.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                if now.saturating_duration_since(entry.last_logged_at) >= self.window {
+                    let suppressed = entry.suppressed;
+                    entry.last_logged_at = now;
+                    entry.suppressed = 0;
+                    RangeLogDecision::Emit { suppressed }
+                } else {
+                    entry.suppressed = entry.suppressed.saturating_add(1);
+                    RangeLogDecision::Suppress
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(RangeLogEntry {
+                    last_logged_at: now,
+                    suppressed: 0,
+                });
+                RangeLogDecision::Emit { suppressed: 0 }
+            }
+        }
+    }
+
+    fn prune_at(&self, now: std::time::Instant) {
+        self.entries
+            .retain(|_, v| now.saturating_duration_since(v.last_logged_at) < self.window);
+        if self.entries.len() >= RANGE_LOG_DEDUP_MAX_ENTRIES {
+            self.entries.clear();
+        }
+    }
+}
+
+fn is_dedupable_range_access(
+    method: &Method,
+    status: hyper::StatusCode,
+    range: Option<&str>,
+) -> bool {
+    method == Method::GET
+        && (status == hyper::StatusCode::PARTIAL_CONTENT
+            || (status == hyper::StatusCode::OK && range.is_some()))
+}
+
+struct AccessLogRecord<'a> {
+    ip: &'a str,
+    user: Option<&'a str>,
+    method: &'a Method,
+    decoded_path: &'a str,
+    range: Option<&'a str>,
+    status: hyper::StatusCode,
+    elapsed_ms: u128,
 }
 
 fn resolve_client_ip(remote_addr: Option<SocketAddr>, headers: &hyper::HeaderMap) -> String {
@@ -183,40 +285,75 @@ fn resolve_client_ip(remote_addr: Option<SocketAddr>, headers: &hyper::HeaderMap
     addr.ip().to_string()
 }
 
-fn log_access(
-    ip: &str,
-    user: Option<&str>,
-    method: &Method,
-    decoded_path: &str,
-    range: Option<&str>,
-    status: hyper::StatusCode,
-    elapsed_ms: u128,
-) {
-    let code = status.as_u16();
-    let user = user.unwrap_or("-");
-    let range = range.unwrap_or("-");
-    if code == 401 || code == 403 || status.is_server_error() {
+fn log_access(deduper: &RangeLogDeduper, rec: &AccessLogRecord<'_>) {
+    let code = rec.status.as_u16();
+    let user = rec.user.unwrap_or("-");
+    let range = rec.range.unwrap_or("-");
+    if code == 401 || code == 403 || rec.status.is_server_error() {
         warn!(
             target: "quarkdrive_webdav::access",
-            ip,
+            ip = rec.ip,
             user,
-            method = %method,
-            path = decoded_path,
+            method = %rec.method,
+            path = rec.decoded_path,
             range,
             status = code,
-            elapsed_ms,
+            elapsed_ms = rec.elapsed_ms,
             "http access"
         );
+    } else if is_dedupable_range_access(rec.method, rec.status, rec.range) {
+        match deduper.check(rec.ip, user, rec.decoded_path) {
+            RangeLogDecision::Suppress => {
+                debug!(
+                    target: "quarkdrive_webdav::access",
+                    ip = rec.ip,
+                    user,
+                    method = %rec.method,
+                    path = rec.decoded_path,
+                    range,
+                    status = code,
+                    elapsed_ms = rec.elapsed_ms,
+                    "http access (deduped range)"
+                );
+            }
+            RangeLogDecision::Emit { suppressed: 0 } => {
+                info!(
+                    target: "quarkdrive_webdav::access",
+                    ip = rec.ip,
+                    user,
+                    method = %rec.method,
+                    path = rec.decoded_path,
+                    range,
+                    status = code,
+                    elapsed_ms = rec.elapsed_ms,
+                    "http access"
+                );
+            }
+            RangeLogDecision::Emit { suppressed } => {
+                info!(
+                    target: "quarkdrive_webdav::access",
+                    ip = rec.ip,
+                    user,
+                    method = %rec.method,
+                    path = rec.decoded_path,
+                    range,
+                    status = code,
+                    elapsed_ms = rec.elapsed_ms,
+                    suppressed,
+                    "http access"
+                );
+            }
+        }
     } else {
         info!(
             target: "quarkdrive_webdav::access",
-            ip,
+            ip = rec.ip,
             user,
-            method = %method,
-            path = decoded_path,
+            method = %rec.method,
+            path = rec.decoded_path,
             range,
             status = code,
-            elapsed_ms,
+            elapsed_ms = rec.elapsed_ms,
             "http access"
         );
     }
@@ -1299,6 +1436,7 @@ mod tests {
             fs,
             strip_prefix: strip_prefix.map(|s| s.to_string()),
             qr_sessions: Arc::new(DashMap::new()),
+            access_log_deduper: RangeLogDeduper::new(std::time::Duration::from_secs(600)),
             remote_addr: None,
         }
     }
@@ -1572,6 +1710,182 @@ mod tests {
 
         assert_eq!(resolve_client_ip(None, &empty_headers), "-");
     }
+
+    #[test]
+    fn test_is_dedupable_range_access() {
+        use hyper::StatusCode;
+        assert!(is_dedupable_range_access(
+            &Method::GET,
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes=0-1023")
+        ));
+        assert!(is_dedupable_range_access(
+            &Method::GET,
+            StatusCode::PARTIAL_CONTENT,
+            None
+        ));
+        assert!(is_dedupable_range_access(
+            &Method::GET,
+            StatusCode::OK,
+            Some("bytes=0-1023")
+        ));
+
+        assert!(!is_dedupable_range_access(&Method::GET, StatusCode::OK, None));
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(
+                !is_dedupable_range_access(&Method::GET, status, Some("bytes=0-1023")),
+                "status {status} should not be deduplicated"
+            );
+        }
+        for method in [
+            Method::HEAD,
+            Method::PUT,
+            Method::from_bytes(b"PROPFIND").unwrap(),
+        ] {
+            assert!(
+                !is_dedupable_range_access(
+                    &method,
+                    StatusCode::PARTIAL_CONTENT,
+                    Some("bytes=0-1023")
+                ),
+                "method {method} should not be deduplicated"
+            );
+        }
+    }
+
+    #[test]
+    fn test_range_log_deduper_window_and_suppression() {
+        let deduper = RangeLogDeduper::new(std::time::Duration::from_secs(600));
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(
+            deduper.check_at("1.2.3.4", "alice", "/movie.mkv", t0),
+            RangeLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(
+            deduper.check_at(
+                "1.2.3.4",
+                "alice",
+                "/movie.mkv",
+                t0 + std::time::Duration::from_secs(10)
+            ),
+            RangeLogDecision::Suppress
+        );
+        assert_eq!(
+            deduper.check_at(
+                "1.2.3.4",
+                "alice",
+                "/movie.mkv",
+                t0 + std::time::Duration::from_secs(599)
+            ),
+            RangeLogDecision::Suppress
+        );
+
+        // Different ip, user, or path are tracked independently
+        assert_eq!(
+            deduper.check_at(
+                "5.6.7.8",
+                "alice",
+                "/movie.mkv",
+                t0 + std::time::Duration::from_secs(20)
+            ),
+            RangeLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(
+            deduper.check_at(
+                "1.2.3.4",
+                "bob",
+                "/movie.mkv",
+                t0 + std::time::Duration::from_secs(20)
+            ),
+            RangeLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(
+            deduper.check_at(
+                "1.2.3.4",
+                "alice",
+                "/other.mkv",
+                t0 + std::time::Duration::from_secs(20)
+            ),
+            RangeLogDecision::Emit { suppressed: 0 }
+        );
+
+        // At t0 + 600s, emit with suppressed count = 2 and reset
+        assert_eq!(
+            deduper.check_at(
+                "1.2.3.4",
+                "alice",
+                "/movie.mkv",
+                t0 + std::time::Duration::from_secs(600)
+            ),
+            RangeLogDecision::Emit { suppressed: 2 }
+        );
+        assert_eq!(
+            deduper.check_at(
+                "1.2.3.4",
+                "alice",
+                "/movie.mkv",
+                t0 + std::time::Duration::from_secs(700)
+            ),
+            RangeLogDecision::Suppress
+        );
+        assert_eq!(
+            deduper.check_at(
+                "1.2.3.4",
+                "alice",
+                "/movie.mkv",
+                t0 + std::time::Duration::from_secs(1200)
+            ),
+            RangeLogDecision::Emit { suppressed: 1 }
+        );
+    }
+
+    #[test]
+    fn test_range_log_deduper_zero_window_disables_dedup() {
+        let deduper = RangeLogDeduper::new(std::time::Duration::ZERO);
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            deduper.check_at("1.2.3.4", "-", "/movie.mkv", t0),
+            RangeLogDecision::Emit { suppressed: 0 }
+        );
+        assert_eq!(
+            deduper.check_at("1.2.3.4", "-", "/movie.mkv", t0),
+            RangeLogDecision::Emit { suppressed: 0 }
+        );
+        assert!(deduper.entries.is_empty());
+    }
+
+    #[test]
+    fn test_range_log_deduper_prunes_expired_entries() {
+        let deduper = RangeLogDeduper::new(std::time::Duration::from_secs(600));
+        let t0 = std::time::Instant::now();
+        deduper.check_at("1.1.1.1", "-", "/old.mkv", t0);
+        deduper.check_at(
+            "2.2.2.2",
+            "-",
+            "/fresh.mkv",
+            t0 + std::time::Duration::from_secs(500),
+        );
+
+        deduper.prune_at(t0 + std::time::Duration::from_secs(600));
+
+        assert!(
+            !deduper
+                .entries
+                .contains_key(&("1.1.1.1".to_string(), "-".to_string(), "/old.mkv".to_string()))
+        );
+        assert!(
+            deduper
+                .entries
+                .contains_key(&("2.2.2.2".to_string(), "-".to_string(), "/fresh.mkv".to_string()))
+        );
+    }
 }
 
 impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
@@ -1697,13 +2011,16 @@ impl Service<Request<hyper::body::Incoming>> for QuarkDriveWebDav {
             .await;
 
             log_access(
-                &client_ip,
-                logged_user.as_deref(),
-                &req_method,
-                &decoded_path,
-                req_range.as_deref(),
-                resp.status(),
-                started.elapsed().as_millis(),
+                &browser_handler.access_log_deduper,
+                &AccessLogRecord {
+                    ip: &client_ip,
+                    user: logged_user.as_deref(),
+                    method: &req_method,
+                    decoded_path: &decoded_path,
+                    range: req_range.as_deref(),
+                    status: resp.status(),
+                    elapsed_ms: started.elapsed().as_millis(),
+                },
             );
 
             Ok(resp)
@@ -1719,6 +2036,7 @@ pub struct MakeSvc {
     pub fs: QuarkDriveFileSystem,
     pub strip_prefix: Option<String>,
     pub qr_sessions: QrSessionStore,
+    pub access_log_deduper: RangeLogDeduper,
 }
 
 impl Service<Option<SocketAddr>> for MakeSvc {
@@ -1733,6 +2051,7 @@ impl Service<Option<SocketAddr>> for MakeSvc {
         let fs = self.fs.clone();
         let strip_prefix = self.strip_prefix.clone();
         let qr_sessions = self.qr_sessions.clone();
+        let access_log_deduper = self.access_log_deduper.clone();
 
         Box::pin(async move {
             Ok(QuarkDriveWebDav {
@@ -1742,6 +2061,7 @@ impl Service<Option<SocketAddr>> for MakeSvc {
                 fs,
                 strip_prefix,
                 qr_sessions,
+                access_log_deduper,
                 remote_addr,
             })
         })

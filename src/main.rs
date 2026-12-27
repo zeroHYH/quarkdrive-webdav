@@ -99,6 +99,9 @@ struct Opt {
     /// Enable debug log
     #[arg(long)]
     debug: bool,
+    /// Deduplication window in seconds for repeated HTTP range access logs (0 to disable)
+    #[arg(long, env = "ACCESS_LOG_DEDUP_SECS", default_value = "600")]
+    access_log_dedup_secs: u64,
     /// Disable self auto upgrade
     #[arg(long)]
     no_self_upgrade: bool,
@@ -371,6 +374,9 @@ async fn main() -> anyhow::Result<()> {
         fs: fs_for_browser,
         strip_prefix,
         qr_sessions: Arc::new(dashmap::DashMap::new()),
+        access_log_deduper: webdav::RangeLogDeduper::new(Duration::from_secs(
+            opt.access_log_dedup_secs,
+        )),
     };
 
     #[cfg(not(unix))]
